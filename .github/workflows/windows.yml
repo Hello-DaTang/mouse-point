@@ -25,10 +25,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
+      - name: Sample CPU and memory on a synthetic pointer path
+        run: cargo test --locked --release --bin mouse-point measure_overlay -- --ignored --nocapture
       - name: Compute SHA-256
         working-directory: target/release
         run: |
           $hash = (Get-FileHash mouse-point.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "mouse-point.exe $((Get-Item mouse-point.exe).Length) bytes, SHA256 $hash"
           "$hash  mouse-point.exe" | Set-Content -Encoding ascii SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:

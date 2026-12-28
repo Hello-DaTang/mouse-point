@@ -1,6 +1,8 @@
 //! Single-threaded Win32 host. Window callbacks never borrow the animation
 //! or its DIB, even when the shell runs a nested popup-menu message loop.
 mod input;
+#[cfg(test)]
+mod profile;
 mod surface;
 mod tray;
 
