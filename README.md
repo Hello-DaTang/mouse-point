@@ -2,7 +2,7 @@
 
 一只追着鼠标跑的黑猫，献给喜欢在桌面养猫的 Windows 用户。
 
-![黑猫跟着指针转身、追赶、抬爪、翻滚，最后把尾巴圈起来睡觉](preview.gif)
+![黑猫追着指针跑、抬爪、转尾巴，伸完懒腰蜷起来睡觉，再慢慢醒来](preview.gif)
 
 移动鼠标，黑猫会跟着走，距离拉大时会跑起来。试着用鼠标画个圈，它会先转头，再转身，尾巴跟着摆过去。停下来，它会坐好，抬头看着指针。
 
@@ -19,7 +19,18 @@
 | 按住按键 | 保持举爪，拖动时继续跟随，松开再拍下去 |
 | 滚动滚轮 | 收起四爪、卷起尾巴，团成一团翻个跟头，落地后站稳 |
 
-Windows 指针变成转圈或箭头旁带圈时，它会连续翻滚，忙完就收住最后一圈。长按举爪优先。快速晃动鼠标会让它晕头转向，闲下来约 5 秒就会趴下睡觉。
+## 逗逗小猫
+
+![从左到右依次是忙碌转尾巴、伸懒腰和睡醒、撒娇转身、晕倒后爬起来](reactions.gif)
+
+| 从左到右 | 怎么触发 | 小猫的反应 |
+| --- | --- | --- |
+| 忙碌 | Windows 指针变成转圈或箭头旁带圈 | 坐稳，歪着头眯起眼睛，尾尖在身旁一圈圈地转。按住鼠标时会优先举爪 |
+| 伸懒腰和睡醒 | 停下鼠标，睡着后轻轻挪一下 | 约 3.2 秒时伸出前爪、翘起尾巴，约 5 秒时蜷起来睡觉。醒来时会眨眼、抖耳朵，再抬头看你 |
+| 撒娇转身 | 小幅快速来回晃几次 | 眯眼踩着小碎步转一圈，歪头时冒出一颗小爱心 |
+| 晕倒 | 大幅快速来回晃几次 | 眼冒金星，晃两下侧身倒下，然后自己爬起来 |
+
+想试试撒娇，可以在相距约 30 像素的两个点之间，快速来回移动三趟。把距离拉到约 80 像素，就能看到它晕倒。这里按默认大小、100% 显示缩放估算，猫越大，晃动的距离也要越大。
 
 ## 下载与运行
 
@@ -43,7 +54,7 @@ Windows 指针变成转圈或箭头旁带圈时，它会连续翻滚，忙完就
 
 | 场景 | 目标帧率 |
 | --- | ---: |
-| 走跑、转身、挥爪、翻滚、眩晕 | 60 FPS |
+| 走跑、转身、挥爪、翻滚、转尾巴等动作 | 60 FPS |
 | 省电模式下活动 | 30 FPS |
 | 坐着等待 | 12 FPS |
 | 睡眠 | 4 FPS |
@@ -67,12 +78,13 @@ cargo clippy --locked --all-targets -- -D warnings
 | --- | --- |
 | 跟随距离、惯性、动作切换 | [src/motion.rs](src/motion.rs) |
 | 毛色、表情和肢体动画 | [art.rs](src/art.rs) · [face.rs](src/art/face.rs) · [body.rs](src/art/body.rs) |
+| 转尾巴、伸懒腰、睡醒、撒娇和晕倒 | [reactions.rs](src/art/reactions.rs) |
 | 窗口、DPI 和刷新调度 | [src/desktop/mod.rs](src/desktop/mod.rs) |
 | 鼠标事件与托盘 | [input.rs](src/desktop/input.rs) · [tray.rs](src/desktop/tray.rs) |
 | 透明位图与系统图标 | [surface.rs](src/desktop/surface.rs) |
-| 生成演示动画 | [preview.rs](examples/preview.rs) · [turn.rs](examples/turn.rs) · [gestures.rs](examples/gestures.rs) |
+| 生成演示动画 | [preview.rs](examples/preview.rs) · [turn.rs](examples/turn.rs) · [gestures.rs](examples/gestures.rs) · [reactions.rs](examples/reactions.rs) |
 
-在 Windows 上运行以下命令可以复测渲染开销。测试使用模拟轨迹，在真实的分层窗口上绘制，不会移动你的鼠标。每档持续 4 秒。CPU 以一个逻辑处理器为 100%，内存为测试进程的工作集。结果包含绘制和窗口更新，未计入桌面合成器和真实鼠标的输入负载。
+在 Windows 上运行以下命令可以复测渲染开销。测试使用模拟轨迹，在真实的分层窗口上绘制，不会移动你的鼠标。依次测量正常跟随、省电跟随、忙碌转尾巴和睡眠，每档持续 4 秒。CPU 以一个逻辑处理器为 100%，内存为测试进程的工作集。结果包含绘制和窗口更新，未计入桌面合成器和真实鼠标的输入负载。
 
 ```powershell
 cargo test --locked --release --bin mouse-point measure_overlay -- --ignored --nocapture

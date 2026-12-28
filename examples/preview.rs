@@ -11,8 +11,8 @@ use tiny_skia::{FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transfor
 const WIDTH: u32 = 616;
 const HEIGHT: u32 = 336;
 const SIDE: u32 = 152;
-const FRAMES: i32 = 297;
-const WARMUP: i32 = 60;
+const FRAMES: i32 = 356;
+const WARMUP: i32 = 110;
 const DT: f32 = 1.0 / 25.0;
 const CLICKS: [i32; 2] = [99, 188];
 const HOLD: std::ops::Range<i32> = CLICKS[1]..219;
@@ -32,11 +32,11 @@ fn pointer(n: i32) -> Point {
     let drag = ease(195, 208);
     let home = ease(223, 232);
     let settle = ease(232, 245);
-    let wake = ease(278, 288);
+    let wake = ease(328, 332);
     Point {
-        x: x - 474. * dash + 169. * return_to_center - 146. * drag + 446. * home - 156. * settle
-            + 28. * wake,
-        y: y - 100. * dash * (1. - dash) + 46. * drag - 49. * home + 18. * wake,
+        x: x - 474. * dash + 169. * return_to_center - 146. * drag + 446. * home - 140. * settle
+            + 12. * wake,
+        y: y - 100. * dash * (1. - dash) + 46. * drag - 38. * home + 7. * wake,
     }
 }
 
@@ -107,8 +107,8 @@ fn main() -> io::Result<()> {
         let n = i.rem_euclid(FRAMES);
         let p = pointer(n);
         if n == 256 {
-            // Skip the wait before sleep.
-            for _ in 0..20 {
+            // Shorten the idle wait, keeping the entire stretch.
+            for _ in 0..11 {
                 cat.step(0.25, p, bounds, SIDE as f32, false, false);
             }
         }

@@ -46,8 +46,12 @@ pub enum Pose {
     Run,
     Pounce,
     Roll,
+    Busy,
+    Purr,
     Dizzy,
+    Stretch,
     Sleep,
+    Wake,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,7 +67,7 @@ pub struct Frame {
     pub center: Point,
     pub pose: Pose,
     pub paw: Paw,
-    /// Rotation direction fixed when a roll starts, even across a pointer reversal.
+    /// Side fixed when a reaction starts, even across a pointer reversal.
     pub roll_sign: f32,
     /// Radians from screen down (towards the viewer), positive towards the right.
     pub yaw: f32,
@@ -88,43 +92,78 @@ pub struct PointerInput {
     pub busy: bool,
 }
 
-/// Detect large, quick reversals in any direction. Comparing entire strokes
-/// instead of consecutive samples keeps detection independent of polling rate.
+/// Measure complete strokes between peaks, not per-frame pointer deltas.
+/// A small reversal is ignored until it has travelled a quarter of the cat's
+/// width. Both gentle and hard shakes require four matching reversals.
 #[derive(Default)]
 struct Shake {
-    anchor: Point,
-    direction: Point,
+    origin: Point,
+    tip: Point,
     turns: u8,
+    hard: bool,
     elapsed: f32,
 }
 
 impl Shake {
-    fn update(&mut self, dt: f32, pointer: Point, size: f32) -> bool {
+    fn new(pointer: Point) -> Self {
+        Self {
+            origin: pointer,
+            tip: pointer,
+            ..Self::default()
+        }
+    }
+
+    fn update(&mut self, dt: f32, pointer: Point, size: f32) -> Option<Pose> {
+        let min = 0.25 * size;
+        let forward = self.tip.delta(self.origin);
+        let length = forward.length();
+        if length < min {
+            // A shake may start halfway between two peaks. Keep the
+            // widest pair seen until we can measure a full stroke.
+            let a = pointer.delta(self.origin).length();
+            let b = pointer.delta(self.tip).length();
+            if a.max(b) > length {
+                if b > a {
+                    self.origin = self.tip;
+                }
+                self.tip = pointer;
+                self.elapsed = 0.;
+            }
+            return None;
+        }
+
         self.elapsed += dt;
-        let stroke = pointer.delta(self.anchor);
-        let distance = stroke.length();
-        if distance < 0.7 * size {
-            return false;
+        let reverse = pointer.delta(self.tip);
+        let dot = forward.x * reverse.x + forward.y * reverse.y;
+        if dot >= 0. {
+            self.tip = pointer;
+            return None;
         }
-        self.anchor = pointer;
-        let direction = Point {
-            x: stroke.x / distance,
-            y: stroke.y / distance,
-        };
-        let dot = direction.x * self.direction.x + direction.y * self.direction.y;
-        self.direction = direction;
-        if self.elapsed > 0.24 || dot.abs() < 0.5 {
+        let distance = reverse.length();
+        if distance < min {
+            return None;
+        }
+
+        // Reset on a pause or a broad curve. Classify the completed stroke
+        // at its peak so a large sweep never first looks like a gentle shake.
+        let hard = length >= 0.7 * size;
+        if self.elapsed > 0.24 || dot > -0.8 * distance * length {
             self.turns = 0;
-            self.elapsed = 0.0;
-        } else if dot < 0.0 {
+        } else if hard != self.hard {
+            self.turns = 1;
+        } else {
             self.turns += 1;
-            self.elapsed = 0.0;
         }
+        self.hard = hard;
+        self.elapsed = 0.;
+        self.origin = self.tip;
+        self.tip = pointer;
         if self.turns == 4 {
             self.turns = 0;
-            return true;
+            Some(if hard { Pose::Dizzy } else { Pose::Purr })
+        } else {
+            None
         }
-        false
     }
 }
 
@@ -159,7 +198,7 @@ impl Cat {
             velocity: Point::default(),
             pointer,
             quiet: 0.0,
-            shake: Shake::default(),
+            shake: Shake::new(pointer),
             placed: false,
             sit_right: false,
             turning: false,
@@ -225,7 +264,19 @@ impl Cat {
             if moved { delta.x } else { 0.0 },
             relocate,
         );
-        let shake = self.shake.update(dt, self.pointer, size);
+        let shake = if relocate
+            || self.quiet > 0.24
+            || input.held
+            || input.pressed
+            || input.scroll
+            || input.busy
+            || matches!(self.frame.pose, Pose::Pounce | Pose::Roll | Pose::Dizzy)
+        {
+            self.shake = Shake::new(self.pointer);
+            None
+        } else {
+            self.shake.update(dt, self.pointer, size)
+        };
         self.animate(dt, self.velocity.length() / size, input, shake);
         let f = &mut self.frame;
         f.stride = match f.pose {
@@ -261,10 +312,6 @@ impl Cat {
             self.placed = true;
             f.center = target;
             self.velocity = Point::default();
-            self.shake = Shake {
-                anchor: p,
-                ..Shake::default()
-            };
         } else {
             // Exact critically damped spring solution for a fixed target.
             // The same elapsed time yields the same motion at 30 and 60 Hz.
@@ -341,10 +388,12 @@ impl Cat {
             || (yaw - f.tail_yaw).abs() > 0.02;
     }
 
-    fn animate(&mut self, dt: f32, speed: f32, input: PointerInput, shake: bool) {
+    fn animate(&mut self, dt: f32, speed: f32, input: PointerInput, shake: Option<Pose>) {
         use Pose::*;
         const RAISE: f32 = 0.16;
         const STRIKE: f32 = 0.24;
+        const STRETCH_AT: f32 = 3.2;
+        const SLEEP_AT: f32 = 5.;
         let f = &mut self.frame;
         // The way up and the strike have different paths. A second tap
         // during the strike retraces it, so the paw stays on the same arc.
@@ -368,16 +417,11 @@ impl Cat {
             self.lifting_again = f.phase > 0.5;
             return;
         }
-        // Loop at a gentler pace while Windows is busy. Retain the fractional
-        // part across frames, then finish the current turn when the cursor clears.
-        if f.pose == Roll && input.busy {
+        // A busy cursor replaces any roll immediately and clears the wheel
+        // queue. A held paw or an unfinished strike still takes precedence.
+        if input.busy {
             self.roll_queued = false;
-            f.phase = (f.phase + dt / 0.8).fract();
-            return;
-        }
-        // A burst of wheel events buys at most one extra turn. Store no
-        // wheel input while the paws are busy, and cancel on a click.
-        if f.pose == Roll && input.scroll {
+        } else if f.pose == Roll && input.scroll {
             self.roll_queued = true;
         }
         let mut elapsed = dt;
@@ -391,10 +435,14 @@ impl Cat {
             f.phase = 0.5;
             elapsed -= remaining;
         }
+        let uninterrupted = !input.busy && !input.scroll;
+        let chasing = speed > 6.5 || (f.phase > 0.1 && self.quiet < 0.04 && speed > 1.0);
         let duration = match f.pose {
             Pounce => 2.0 * STRIKE,
-            Roll => 0.64,
-            Dizzy if !input.busy => 1.35,
+            Roll if !input.busy => 0.64,
+            Dizzy if uninterrupted => 2.4,
+            Purr if uninterrupted && shake != Some(Dizzy) => 2.1,
+            Wake if uninterrupted && !chasing && shake.is_none() => 0.82,
             _ => 0.0,
         };
         // Finish one-shot reactions even if a wheel keeps sending events.
@@ -410,29 +458,43 @@ impl Cat {
             }
             f.phase = 0.0;
         }
-        let next = if input.busy || input.scroll {
-            f.roll_sign = if self.sit_right { -1. } else { 1. };
+        let next = if input.busy {
+            Busy
+        } else if input.scroll {
             Roll
-        } else if shake {
-            Dizzy
+        } else if let Some(gesture) = shake {
+            gesture
+        } else if f.pose == Sleep && self.quiet == 0. {
+            Wake
         } else if speed > 6.5 || (f.pose == Run && speed > 5.0) {
             Run
         } else if speed > 0.35 || (f.pose == Walk && speed > 0.2) {
             Walk
-        } else if self.quiet >= 5.0 {
+        } else if self.quiet >= SLEEP_AT {
             Sleep
+        } else if self.quiet >= STRETCH_AT {
+            Stretch
         } else {
             Idle
         };
-        if next != f.pose && !matches!((f.pose, next), (Walk, Run) | (Run, Walk)) {
+        let entering = next != f.pose;
+        if entering && !matches!((f.pose, next), (Walk, Run) | (Run, Walk)) {
             f.phase = 0.0;
+            f.roll_sign = if self.sit_right { -1. } else { 1. };
         }
         f.pose = next;
+        if next == Stretch {
+            // Derive the entire stretch from quiet time so the first idle
+            // tick and the faster animation ticks share the same deadline.
+            f.phase = (self.quiet - STRETCH_AT) / (SLEEP_AT - STRETCH_AT);
+            return;
+        }
         let hz = match next {
             Walk => (speed * 0.7).clamp(1.2, 3.5),
             Run => (speed * 0.5).clamp(3.5, 5.5),
             Idle => 0.32,
             Sleep => 0.25,
+            Busy if !entering => 1. / 1.25,
             _ => 0.0,
         };
         f.phase = (f.phase + dt * hz).fract();
@@ -559,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_cursor_wakes_the_cat_loops_and_finishes_upright() {
+    fn busy_cursor_wakes_the_cat_and_loops_only_the_tail() {
         let mut cat = Cat::new(START);
         for _ in 0..24 {
             cat.step(0.25, START, SCREEN, 80., false, false);
@@ -570,17 +632,37 @@ mod tests {
         let mut turns = 0;
         for _ in 0..170 {
             let f = cat.step_with_input(0.04, START, SCREEN, 80., BUSY);
-            assert_eq!(f.pose, Pose::Roll);
+            assert_eq!(f.pose, Pose::Busy);
+            assert_eq!(f.stride, 0.);
             if f.phase < phase {
                 turns += 1;
             }
             phase = f.phase;
         }
-        assert_eq!(turns, 8);
-        let finish = tick(&mut cat, START);
-        assert!(finish.pose == Pose::Roll && finish.phase > phase);
-        for _ in 0..40 {
-            tick(&mut cat, START);
+        assert_eq!(turns, 5);
+        assert!((phase - 0.44).abs() < 0.001);
+        assert_eq!(tick(&mut cat, START).pose, Pose::Idle);
+    }
+
+    #[test]
+    fn busy_cancels_a_queued_roll_and_discards_wheel_ticks() {
+        let mut cat = Cat::new(START);
+        for _ in 0..2 {
+            cat.step(0.04, START, SCREEN, 80., false, true);
+        }
+        let event = PointerInput {
+            scroll: true,
+            ..BUSY
+        };
+        let f = cat.step_with_input(0.04, START, SCREEN, 80., event);
+        assert_eq!((f.pose, f.phase), (Pose::Busy, 0.));
+        assert_eq!(tick(&mut cat, START).pose, Pose::Idle);
+        assert_eq!(
+            cat.step(0.04, START, SCREEN, 80., false, true).pose,
+            Pose::Roll
+        );
+        for _ in 0..17 {
+            cat.step(0.04, START, SCREEN, 80., false, false);
         }
         assert_eq!(cat.frame.pose, Pose::Idle);
     }
@@ -597,7 +679,7 @@ mod tests {
         let dropping = cat.step_with_input(0.12, START, SCREEN, 80., BUSY);
         assert_eq!((dropping.pose, dropping.phase), (Pose::Pounce, 0.75));
         let back = cat.step_with_input(0.12, START, SCREEN, 80., BUSY);
-        assert_eq!((back.pose, back.phase), (Pose::Roll, 0.0));
+        assert_eq!((back.pose, back.phase), (Pose::Busy, 0.0));
     }
 
     #[test]
@@ -903,6 +985,178 @@ mod tests {
     }
 
     #[test]
+    fn quiet_stretch_flows_into_sleep_and_a_nudge_wakes() {
+        for fps in [30, 60] {
+            let mut cat = Cat::new(START);
+            let mut continued = 0.;
+            let dt = 1. / fps as f32;
+            for n in 1..=6 * fps {
+                let f = cat.step(dt, START, SCREEN, 80., false, false);
+                let t = n as f32 * dt;
+                if t < 3.19 {
+                    assert_eq!(f.pose, Pose::Idle);
+                } else if (3.21..4.99).contains(&t) {
+                    assert_eq!(f.pose, Pose::Stretch);
+                    assert!(f.phase > continued && f.phase < 1.);
+                    continued = f.phase;
+                } else if t > 5.01 {
+                    assert_eq!(f.pose, Pose::Sleep);
+                }
+            }
+            let p = Point {
+                x: START.x + 8.,
+                ..START
+            };
+            let f = cat.step(dt, p, SCREEN, 80., false, false);
+            assert_eq!((f.pose, f.phase), (Pose::Wake, 0.));
+            for _ in 0..fps / 2 {
+                assert_eq!(cat.step(dt, p, SCREEN, 80., false, false).pose, Pose::Wake);
+            }
+            assert!(cat.frame.center.x > f.center.x);
+            for _ in 0..fps / 2 {
+                cat.step(dt, p, SCREEN, 80., false, false);
+            }
+            assert_eq!(cat.frame.pose, Pose::Idle);
+        }
+    }
+
+    #[test]
+    fn chasing_interrupts_stretch_and_waking() {
+        for (ticks, pose) in [(16, Pose::Stretch), (24, Pose::Sleep)] {
+            let mut cat = Cat::new(START);
+            for _ in 0..ticks {
+                cat.step(0.25, START, SCREEN, 80., false, false);
+            }
+            assert_eq!(cat.frame.pose, pose);
+            let mut p = START;
+            for _ in 0..10 {
+                p.x += 4.;
+                tick(&mut cat, p);
+            }
+            assert_eq!(cat.frame.pose, Pose::Walk);
+        }
+    }
+
+    #[test]
+    fn small_slow_nudge_lets_the_cat_finish_waking() {
+        for fps in [30, 60] {
+            let mut cat = Cat::new(START);
+            for _ in 0..24 {
+                cat.step(0.25, START, SCREEN, 80., false, false);
+            }
+            for i in 1..=fps * 3 / 4 {
+                let t = i as f32 / fps as f32;
+                let p = Point {
+                    x: START.x + 8. * (t / 0.15).min(1.),
+                    ..START
+                };
+                let f = cat.step(1. / fps as f32, p, SCREEN, 80., false, false);
+                if t > 0.05 {
+                    assert_eq!(f.pose, Pose::Wake);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gentle_shake_can_start_halfway_between_peaks() {
+        for fps in [30, 60] {
+            let mut cat = Cat::new(START);
+            for i in 0..fps {
+                let x = START.x + 14. * (TAU * 3. * i as f32 / fps as f32).sin();
+                cat.step(
+                    1. / fps as f32,
+                    Point { x, ..START },
+                    SCREEN,
+                    80.,
+                    false,
+                    false,
+                );
+            }
+            assert_eq!(cat.frame.pose, Pose::Purr);
+        }
+    }
+
+    #[test]
+    fn shake_uses_stroke_amplitude_across_frame_rates() {
+        for fps in [30, 60, 120] {
+            for (distance, reaction) in [(28., Pose::Purr), (96., Pose::Dizzy)] {
+                let mut cat = Cat::new(START);
+                tick(&mut cat, START);
+                let frames = fps / 6;
+                let mut p = START;
+                for i in 0..6 {
+                    for _ in 0..frames {
+                        p.x += if i % 2 == 0 { distance } else { -distance } / frames as f32;
+                        let frame = cat.step(1. / fps as f32, p, SCREEN, 80., false, false);
+                        if matches!(frame.pose, Pose::Purr | Pose::Dizzy) {
+                            assert_eq!(frame.pose, reaction);
+                        }
+                    }
+                }
+                assert_eq!(cat.frame.pose, reaction);
+                for _ in 0..fps * 2 {
+                    cat.step(1. / fps as f32, p, SCREEN, 80., false, false);
+                }
+                if reaction == Pose::Dizzy {
+                    assert_eq!(cat.frame.pose, Pose::Dizzy);
+                }
+                for _ in 0..fps / 2 {
+                    cat.step(1. / fps as f32, p, SCREEN, 80., false, false);
+                }
+                assert_eq!(cat.frame.pose, Pose::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn hard_shake_supersedes_a_purr_and_click_interrupts_the_fall() {
+        let mut cat = Cat::new(START);
+        tick(&mut cat, START);
+        for (distance, pose) in [(28., Pose::Purr), (96., Pose::Dizzy)] {
+            for n in 0..6 {
+                let p = if n % 2 == 0 {
+                    Point {
+                        x: START.x + distance,
+                        ..START
+                    }
+                } else {
+                    START
+                };
+                cat.step(0.12, p, SCREEN, 80., false, false);
+            }
+            assert_eq!(cat.frame.pose, pose);
+        }
+        assert_eq!(
+            cat.step(0.02, START, SCREEN, 80., true, false).pose,
+            Pose::Pounce
+        );
+    }
+
+    #[test]
+    fn jitter_circles_and_slow_strokes_are_not_shakes() {
+        let mut detector = Shake::new(START);
+        for i in 0..300 {
+            let (x, y) = (i as f32 * TAU / 30.).sin_cos();
+            let p = Point {
+                x: START.x + 80. * x,
+                y: START.y + 80. * y,
+            };
+            assert_eq!(detector.update(1. / 60., p, 80.), None);
+        }
+        for (distance, dt) in [(8., 0.06), (34., 0.28)] {
+            let mut detector = Shake::new(START);
+            for i in 0..24 {
+                let p = Point {
+                    x: START.x + if i % 2 == 0 { distance } else { 0. },
+                    ..START
+                };
+                assert_eq!(detector.update(dt, p, 80.), None);
+            }
+        }
+    }
+
+    #[test]
     fn only_rapid_reversals_cause_dizziness() {
         for (wait, expected) in [(4, true), (20, false)] {
             let mut cat = Cat::new(START);
@@ -914,7 +1168,7 @@ mod tests {
                 }
             }
             assert_eq!(cat.frame.pose == Pose::Dizzy, expected);
-            for _ in 0..90 {
+            for _ in 0..150 {
                 tick(&mut cat, START);
             }
             assert_eq!(tick(&mut cat, START).pose, Pose::Idle);

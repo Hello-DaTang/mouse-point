@@ -47,7 +47,9 @@ fn planted_paws_push_back_in_both_directions() {
 #[test]
 fn every_pose_draws_a_premultiplied_sprite_on_a_clear_background() {
     use Pose::*;
-    for pose in [Idle, Walk, Run, Pounce, Roll, Dizzy, Sleep] {
+    for pose in [
+        Idle, Walk, Run, Pounce, Roll, Busy, Purr, Dizzy, Stretch, Sleep, Wake,
+    ] {
         let mut pixels = vec![255; 80 * 80 * 4];
         for n in 0..16 {
             let frame = Frame {
@@ -169,6 +171,40 @@ fn rolling_in_either_direction_keeps_ears_and_tail_inside() {
                     assert_eq!(pixel[3], 0, "sign={sign}, phase={n}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn busy_tail_circles_on_both_sides_with_paws_planted() {
+    let mut pixels = vec![0; 100 * 100 * 4];
+    for sign in [-1., 1.] {
+        let mut contact = None;
+        for n in 0..32 {
+            let phase = n as f32 / 32.;
+            let frame = Frame {
+                center: Point::default(),
+                pose: Pose::Busy,
+                paw: Paw::Left,
+                roll_sign: sign,
+                yaw: sign * 0.8,
+                head_yaw: sign * 0.46,
+                tail_yaw: sign * 0.8,
+                stride: 0.,
+                phase,
+                look_y: -0.8,
+            };
+            render(&mut pixels, 100, frame, false);
+            let data = pixels.as_chunks::<4>().0;
+            let (s, c) = (phase * TAU).sin_cos();
+            let x = (50. - sign * (30.5 - 11.6 * c)) as usize;
+            let y = (39. + 11.6 * s) as usize;
+            let [_, _, red, alpha] = data[y * 100 + x];
+            assert!(red < 50 && alpha == 255, "missing tip at {x}, {y}");
+            // Sample the paw silhouette at the floor, excluding the shadow.
+            let row: Vec<_> = data[7930..7970].iter().map(|p| p[3] > 128).collect();
+            assert!(row.iter().any(|&opaque| opaque));
+            assert_eq!(contact.get_or_insert_with(|| row.clone()), &row);
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Opt-in, paced Windows measurement. No input injection or cursor movement.
 use super::*;
+use mouse_point::motion::PointerInput;
 use std::f32::consts::TAU;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 
@@ -32,7 +33,7 @@ fn working_set_mib() -> f64 {
 }
 
 #[test]
-#[ignore = "opens an overlay and measures three paced workloads"]
+#[ignore = "opens an overlay and measures four paced workloads"]
 fn measure_overlay() -> io::Result<()> {
     let window = Window::create()?;
     let timer = clock()?;
@@ -44,13 +45,24 @@ fn measure_overlay() -> io::Result<()> {
         y: center.y as f32,
     };
     let mut cat = Cat::new(origin);
-    let mut step = |p, dt| cat.step(dt, p, bounds, side as f32, false, false);
-    surface.present(window.0, step(origin, 0.))?;
+    let mut step = |p, dt, busy| {
+        cat.step_with_input(
+            dt,
+            p,
+            bounds,
+            side as f32,
+            PointerInput {
+                busy,
+                ..Default::default()
+            },
+        )
+    };
+    surface.present(window.0, step(origin, 0., false))?;
     window.show(true);
-    for fps in [60u32, 30, 4] {
+    for (fps, busy) in [(60u32, false), (30, false), (60, true), (4, false)] {
         if fps == 4 {
             for _ in 0..30 {
-                step(origin, 0.2);
+                step(origin, 0.2, false);
             }
         }
         let period = Duration::from_secs_f64(1. / fps as f64);
@@ -70,7 +82,7 @@ fn measure_overlay() -> io::Result<()> {
             }
             let now = Instant::now();
             let t = now.duration_since(start).as_secs_f32() * TAU;
-            let pointer = if fps == 4 {
+            let pointer = if fps == 4 || busy {
                 origin
             } else {
                 Point {
@@ -78,7 +90,10 @@ fn measure_overlay() -> io::Result<()> {
                     y: origin.y + 72. * (t * 2.).cos(),
                 }
             };
-            let frame = step(pointer, now.duration_since(previous).as_secs_f32());
+            let frame = step(pointer, now.duration_since(previous).as_secs_f32(), busy);
+            if busy {
+                assert_eq!(frame.pose, Pose::Busy);
+            }
             previous = now;
             surface.present(window.0, frame)?;
             presented += 1;
@@ -88,7 +103,7 @@ fn measure_overlay() -> io::Result<()> {
         let elapsed = start.elapsed().as_secs_f64();
         let cpu = 100. * (cpu_seconds() - cpu_start) / elapsed;
         println!(
-            "overlay {side}px target={fps} fps={:.1} cpu_one_core={cpu:.2}% working_set={:.2}MiB",
+            "overlay {side}px busy={busy} target={fps} fps={:.1} cpu_one_core={cpu:.2}% working_set={:.2}MiB",
             presented as f64 / elapsed,
             working_set_mib()
         );

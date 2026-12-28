@@ -1,3 +1,4 @@
+use super::reactions::ramp;
 use super::*;
 
 impl Brush<'_> {
@@ -46,23 +47,35 @@ impl Brush<'_> {
         let y = 2.8 + 2.4 * look + 3.0 * (c - 0.87);
         let blink = match f.pose {
             Pose::Sleep => 1.,
+            Pose::Wake => {
+                ramp(f.phase, 0.36, 0.08).max(ramp(f.phase, 0.38, 0.48) * ramp(f.phase, 0.60, 0.5))
+            }
+            Pose::Stretch => ramp(f.phase, 0.1, 0.32),
+            Pose::Dizzy => ramp(f.phase, 0.68, 0.76) * ramp(f.phase, 0.92, 0.79),
+            Pose::Purr => ramp(f.phase, 0.00, 0.07) * ramp(f.phase, 0.99, 0.94),
+            Pose::Busy => ramp(f.phase, 0.46, 0.58) * ramp(f.phase, 0.81, 0.67),
             Pose::Roll => ((0.4 - (f.phase - 0.5).abs()) * 10.).clamp(0., 1.),
             Pose::Idle if !icon => (1.6 - (f.phase - 0.49).abs() * 34.).clamp(0., 1.),
             _ => 0.,
         };
         if blink > 0.86 {
             let w = 4.5 * k;
+            let arch = if matches!(f.pose, Pose::Purr | Pose::Busy) {
+                -3.3
+            } else {
+                3.
+            };
             self.line(
                 &curve(
                     (x - w, y),
-                    (x - w * 0.52, y + 3.),
-                    (x + w * 0.52, y + 3.),
+                    (x - w * 0.52, y + arch),
+                    (x + w * 0.52, y + arch),
                     (x + w, y),
                 ),
                 1.55,
                 0xffd882,
             );
-        } else if f.pose == Pose::Dizzy {
+        } else if f.pose == Pose::Dizzy && f.phase < 0.76 {
             for d in [1., -1.] {
                 let w = 3.6 * k;
                 self.line(
@@ -100,10 +113,12 @@ impl Brush<'_> {
         } else {
             0.
         };
-        let folded = if f.pose == Pose::Roll {
-            ((0.42 - (f.phase - 0.5).abs()) * 6.).clamp(0., 1.)
-        } else {
-            0.
+        let folded = match f.pose {
+            Pose::Roll => ((0.42 - (f.phase - 0.5).abs()) * 6.).clamp(0., 1.),
+            Pose::Dizzy => ramp(f.phase, 0.23, 0.42) * ramp(f.phase, 0.96, 0.72) * 0.68,
+            Pose::Stretch => ramp(f.phase, 0., 0.4) * ramp(f.phase, 1., 0.62) * 0.53,
+            Pose::Wake => (TAU * f.phase * 2.).sin().abs() * ramp(f.phase, 0.6, 0.25) * 0.42,
+            _ => 0.,
         };
         for d in [1., -1.] {
             self.ear(d, f.head_yaw, if d < 0. { twitch } else { 0. }, folded);

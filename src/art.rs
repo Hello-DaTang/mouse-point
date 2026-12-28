@@ -2,6 +2,7 @@
 //! turn independently. All paths are built at the current viewing angle.
 mod body;
 mod face;
+mod reactions;
 #[cfg(test)]
 mod tests;
 
