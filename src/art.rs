@@ -8,6 +8,7 @@ use tiny_skia::{
 };
 
 type XY = (f32, f32);
+const PAW_Y: f32 = 76.;
 const INK: u32 = 0x101019;
 const FUR: u32 = 0x242434;
 const RIM: u32 = 0x626179;
@@ -259,9 +260,13 @@ impl Brush<'_> {
                 end,
             ));
         }
+        // The unmirrored cat faces right. Lift a paw only while its x
+        // increases, so it pushes back on the ground. Diagonal paws move together.
+        let [near_front, near_rear] =
+            [1., -1.].map(|sign| (sign * sin * stride, (sign * cos).max(0.) * 8.));
         if walking {
-            self.leg(34., body.1, -sin * stride, cos.max(0.) * 8., true);
-            self.leg(55., body.1, sin * stride, (-cos).max(0.) * 8., true);
+            self.leg(34., body.1, near_front, true);
+            self.leg(55., body.1, near_rear, true);
         }
         let (w, h) = if walking {
             (22., 15.)
@@ -272,11 +277,11 @@ impl Brush<'_> {
         };
         self.fur(&oval(body, w, h));
         if walking {
-            self.leg(29., body.1, sin * stride, (-cos).max(0.) * 8., false);
-            self.leg(50., body.1, -sin * stride, cos.max(0.) * 8., false);
+            self.leg(29., body.1, near_rear, false);
+            self.leg(50., body.1, near_front, false);
         } else if !asleep {
-            self.dot((34., 76. + bob.min(0.)), 8., 4.4, INK);
-            self.dot((59., 76. + bob.min(0.)), 8., 4.4, INK);
+            self.dot((34., PAW_Y + bob.min(0.)), 8., 4.4, INK);
+            self.dot((59., PAW_Y + bob.min(0.)), 8., 4.4, INK);
         }
         let (x, y, tilt) = if walking {
             (62., 44. + bob, cos * 3.)
@@ -352,8 +357,8 @@ impl Brush<'_> {
         }
     }
 
-    fn leg(&mut self, x: f32, y: f32, dx: f32, lift: f32, far: bool) {
-        let foot = (x + dx, 76. - lift);
+    fn leg(&mut self, x: f32, y: f32, (dx, lift): XY, far: bool) {
+        let foot = (x + dx, PAW_Y - lift);
         let p = curve(
             (x, y + 3.),
             (x + dx * 0.4, y + 8.),
@@ -391,6 +396,43 @@ pub fn render(pixels: &mut [u8], side: u32, frame: Frame, face_only: bool) {
 mod tests {
     use super::*;
     use crate::motion::Point;
+
+    #[test]
+    fn planted_paws_push_back_in_both_directions() {
+        // Check the actual sprite, including the left-facing mirror. At mid-step
+        // only the two planted paws reach this row. The shadow is translucent.
+        for pose in [Pose::Walk, Pose::Run] {
+            for facing_left in [false, true] {
+                let contacts = |phase| {
+                    let frame = Frame {
+                        center: Point::default(),
+                        pose,
+                        facing_left,
+                        phase,
+                        look_y: 0.,
+                    };
+                    let mut pixels = vec![0; 100 * 100 * 4];
+                    render(&mut pixels, 100, frame, false);
+                    let start = PAW_Y as usize * 100;
+                    let row = &pixels.as_chunks::<4>().0[start..start + 100];
+                    let left = row.iter().position(|p| p[3] > 128).unwrap();
+                    let right = row.iter().rposition(|p| p[3] > 128).unwrap();
+                    [left, right]
+                };
+                // Each half-cycle plants the opposite diagonal pair.
+                for mid in [0.0_f32, 0.5] {
+                    let before = contacts((mid - 1. / 12.).rem_euclid(1.));
+                    let after = contacts(mid + 1. / 12.);
+                    for (x0, x1) in before.into_iter().zip(after) {
+                        assert!(
+                            if facing_left { x1 > x0 } else { x1 < x0 },
+                            "{pose:?} facing_left={facing_left} phase={mid}: {x0} -> {x1}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_pose_draws_a_premultiplied_sprite_on_a_clear_background() {
