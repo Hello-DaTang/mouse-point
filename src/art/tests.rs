@@ -1,5 +1,6 @@
 use super::*;
-use crate::motion::Point;
+use crate::motion::{Paw, Point};
+use std::f32::consts::PI;
 
 #[test]
 fn planted_paws_push_back_in_both_directions() {
@@ -10,6 +11,8 @@ fn planted_paws_push_back_in_both_directions() {
             let contacts = |phase| {
                 let frame = Frame {
                     center: Point::default(),
+                    paw: Paw::Left,
+                    roll_sign: 1.,
                     pose,
                     yaw,
                     head_yaw: yaw,
@@ -49,6 +52,8 @@ fn every_pose_draws_a_premultiplied_sprite_on_a_clear_background() {
         for n in 0..16 {
             let frame = Frame {
                 center: Point::default(),
+                paw: Paw::Left,
+                roll_sign: 1.,
                 pose,
                 yaw: n as f32 * TAU / 16.,
                 head_yaw: n as f32 * TAU / 16.,
@@ -86,6 +91,8 @@ fn eyes_turn_out_of_view_one_at_a_time() {
     for (yaw, expected) in [(0., 2), (0.46, 2), (PI / 2., 1), (-PI / 2., 1), (PI, 0)] {
         let frame = Frame {
             center: Point::default(),
+            paw: Paw::Left,
+            roll_sign: 1.,
             pose: Pose::Walk,
             yaw,
             head_yaw: yaw,
@@ -102,5 +109,66 @@ fn eyes_turn_out_of_view_one_at_a_time() {
         }
         let groups = columns.split(|x| !x).filter(|run| !run.is_empty()).count();
         assert_eq!(groups, expected, "head angle {yaw}");
+    }
+}
+
+#[test]
+fn left_right_and_middle_clicks_show_the_expected_pads() {
+    for (paw, expected) in [
+        (Paw::Left, [true, false]),
+        (Paw::Right, [false, true]),
+        (Paw::Both, [true, true]),
+    ] {
+        for yaw in [-0.8, 0.8] {
+            let frame = Frame {
+                center: Point::default(),
+                paw,
+                roll_sign: 1.,
+                pose: Pose::Pounce,
+                yaw,
+                head_yaw: yaw,
+                tail_yaw: yaw,
+                stride: 0.,
+                phase: 0.5,
+                look_y: -0.8,
+            };
+            let mut pixels = vec![0; 80 * 80 * 4];
+            render(&mut pixels, 80, frame, false);
+            let mut sides = [false; 2];
+            for (i, &[b, g, r, _]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                // Pink pads are distinct from the amber eyes.
+                if r > 200 && g < 200 && b > 130 {
+                    sides[(i % 80) / 40] = true;
+                }
+            }
+            assert_eq!(sides, expected, "{paw:?} yaw={yaw}");
+        }
+    }
+}
+
+#[test]
+fn rolling_in_either_direction_keeps_ears_and_tail_inside() {
+    let mut pixels = vec![0; 80 * 80 * 4];
+    for sign in [-1., 1.] {
+        for n in 0..32 {
+            let frame = Frame {
+                center: Point::default(),
+                pose: Pose::Roll,
+                paw: Paw::Left,
+                roll_sign: sign,
+                yaw: sign * 0.8,
+                head_yaw: sign * 0.46,
+                tail_yaw: sign * 0.8,
+                stride: 0.,
+                phase: n as f32 / 32.,
+                look_y: -0.8,
+            };
+            render(&mut pixels, 80, frame, false);
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                if matches!(i % 80, 0 | 79) || matches!(i / 80, 0 | 79) {
+                    assert_eq!(pixel[3], 0, "sign={sign}, phase={n}");
+                }
+            }
+        }
     }
 }

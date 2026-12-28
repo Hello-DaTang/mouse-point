@@ -1,4 +1,49 @@
 use super::*;
+use crate::motion::Paw;
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn blend(a: XY, b: XY, t: f32) -> XY {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+/// A swat has a different return path. The paw arcs up while the button is
+/// down, lands in front of the body, then slides back under the shoulder.
+#[derive(Default)]
+struct Swat {
+    lift: f32,
+    reach: f32,
+    impact: f32,
+}
+
+impl Swat {
+    fn new(f: Frame) -> Self {
+        if f.pose != Pose::Pounce {
+            return Self::default();
+        }
+        let drop = smooth((f.phase - 0.5) / 0.18);
+        let pull = smooth((f.phase - 0.77) / 0.23);
+        Self {
+            lift: smooth(f.phase * 2.) * (1. - drop),
+            reach: drop * (1. - pull),
+            impact: smooth((f.phase - 0.64) / 0.04) * (1. - smooth((f.phase - 0.68) / 0.13)),
+        }
+    }
+    fn active(&self) -> f32 {
+        self.lift + self.reach
+    }
+    fn uses(&self, paw: Paw, side: f32) -> bool {
+        self.active() > 0.001
+            && match paw {
+                Paw::Left => side < 0.,
+                Paw::Right => side > 0.,
+                Paw::Both => true,
+            }
+    }
+}
 
 // Project distance along the spine and across the shoulders onto a slightly
 // elevated camera. Positive depth is towards the viewer.
@@ -23,11 +68,16 @@ impl Brush<'_> {
         let root = (rump.0, rump.1 + 7. - gait * 9.);
         // Low, curled tip while sitting. When running, carry the tail high
         // and out to one side so it stays clear of the face on a head-on view.
-        let reach = (s * (35. - gait * 7. + wave * 2.) + c * (24. * gait)) * (1. - 0.45 * tuck);
+        let reach = s * (35. - gait * 7. + wave * 2.) + c * (24. * gait);
         let back = (-f.yaw.cos()).max(0.) * gait;
+        let flick = Swat::new(f).reach;
         let tip = (
             (root.0 - reach + c * sway * 3.).clamp(7., 93.),
-            73. - gait * (45. - c * c * 11.) + 2.2 * wave + bob + 3.0 * sway * gait + 9. * back,
+            73. - flick * 14. - gait * (45. - c * c * 11.)
+                + 2.2 * wave
+                + bob
+                + 3.0 * sway * gait
+                + 9. * back,
         );
         let a = (
             root.0 - reach * 0.42 + c * wave * gait * 3.,
@@ -37,7 +87,13 @@ impl Brush<'_> {
             (tip.0 - s * (6. + sway * 4.) - c * wave * 6.).clamp(7., 93.),
             80. - gait * 39. - back * 8.,
         );
-        let path = curve(root, a, b, tip);
+        let d = f.roll_sign;
+        let path = curve(
+            blend(root, (50. - d * 14., 64.), tuck),
+            blend(a, (50. - d * 36., 44.), tuck),
+            blend(b, (50. + d * 3., 26.), tuck),
+            blend(tip, (50. + d * 18., 48.), tuck),
+        );
         self.line(&path, 5.45, if back > 0. { 0x22222c } else { 0x16161e });
     }
 
@@ -98,34 +154,63 @@ impl Brush<'_> {
         }
     }
 
-    fn swat(&mut self, start: XY, lift: f32, direction: f32) {
-        let d = direction;
-        let (x, y) = (start.0 + d * 25.5 * lift, PAW_Y + 1. - lift * 46.);
+    fn swat(&mut self, leg: &Leg, paw: Paw, swat: &Swat) {
+        let d = leg.side;
+        let both = paw == Paw::Both;
+        let up = (50. + d * if both { 25. } else { 29. }, 34.);
+        let down = (50. + d * if both { 17. } else { 33. }, 76.);
+        let (x, y) = blend(leg.foot, up, swat.lift);
+        let (x, y) = (
+            x + (down.0 - leg.foot.0) * swat.reach,
+            y + (down.1 - leg.foot.1) * swat.reach,
+        );
+        let x = x + d * swat.lift * (1. - swat.lift) * 8.;
+        let bend = swat.lift * 9.;
         self.line(
             &curve(
-                start,
-                (start.0 + d * 4., start.1 + 8.),
-                (x - 6. * d, y + lift * 11.),
+                leg.hip,
+                (leg.hip.0 + d * 3., leg.hip.1 + 9.),
+                (x - d * 6., y + bend),
                 (x, y),
             ),
             9.4,
             FUR,
         );
+        let r = 4.4 + 2.7 * swat.active();
         self.shade(
-            &oval((x, y), 7.1, 7.8),
+            &oval((x, y), r, 4. + swat.lift * 3.8),
             (x - 2., y - 2.),
             10.,
             0x353440,
             0x12121a,
         );
-        if lift > 0.2 {
-            self.dot((x, y + 1.8), 3.35, 2.8, 0xe49391);
+        let pad = smooth((swat.lift - 0.3) / 0.45);
+        if pad > 0.01 {
+            self.dot((x, y + 1.8 * pad), 3.35 * pad, 2.8 * pad, 0xe49391);
             for n in [-1., 0., 1.] {
-                self.dot((x + n * 3.5, y - 3.4 + n * n), 1.28, 1.5, 0xffb4ac);
+                self.dot(
+                    (x + n * 3.5 * pad, y - (3.4 - n * n) * pad),
+                    1.28 * pad,
+                    1.5 * pad,
+                    0xffb4ac,
+                );
             }
         }
-        if lift > 0.65 {
-            self.star((x + 4.5 * d, y - 12.), 4. * lift);
+        if swat.impact > 0.1 {
+            let t = swat.impact;
+            for n in [-1., 0., 1.] {
+                let (u, v) = (x + d * 9., y + n * 2.7);
+                self.line(
+                    &curve(
+                        (u, v),
+                        (u, v),
+                        (u + d * t, v + n * t),
+                        (u + d * 4. * t, v + n * 2.8 * t),
+                    ),
+                    1.5 * t,
+                    INK,
+                );
+            }
         }
     }
 
@@ -168,16 +253,33 @@ impl Brush<'_> {
         let base = self.t;
         let a = f.phase * TAU;
         let (sin, cos) = a.sin_cos();
-        let lift = if f.pose == Pose::Pounce {
-            (f.phase * PI).sin().powi(2)
+        let swat = Swat::new(f);
+        let lift = swat.lift;
+        let (roll, turn, land) = if f.pose == Pose::Roll {
+            // Tuck before leaving the ground, unwind after the feet are below us.
+            let tuck = smooth(f.phase / 0.22) * smooth((1. - f.phase) / 0.22);
+            let turn = smooth((f.phase - 0.10) / 0.8);
+            let land = smooth((f.phase - 0.78) / 0.10) * smooth((1. - f.phase) / 0.12);
+            (tuck, turn, land)
         } else {
-            0.
+            (0., 0., 0.)
         };
-        let roll = if f.pose == Pose::Roll {
-            (f.phase * PI).sin()
-        } else {
-            0.
+        let mut f = f;
+        let strike = match f.paw {
+            Paw::Left => -1.,
+            Paw::Right => 1.,
+            Paw::Both => 0.,
         };
+        // Face the tapping paw, with both forelegs still planted on entry.
+        let weight = swat.active();
+        if weight > 0. {
+            let aim = |from: f32, target: f32| {
+                from + ((target - from + TAU * 0.5).rem_euclid(TAU) - TAU * 0.5) * weight
+            };
+            f.yaw = aim(f.yaw, strike * 0.36);
+            f.head_yaw = aim(f.head_yaw, strike * 0.32);
+        }
+        f.look_y += (0.84 - f.look_y) * swat.reach;
         let wobble = if f.pose == Pose::Dizzy {
             (a * 2.).sin()
         } else {
@@ -210,12 +312,12 @@ impl Brush<'_> {
             return;
         }
         if f.pose == Pose::Roll {
-            let zoom = 1. - 0.20 * (roll * 2.6).min(1.);
+            let zoom = 1. - 0.03 * roll;
             self.t = base
-                .pre_translate(50., 50. - roll * 6.)
-                .pre_rotate(f.phase * 360.)
-                .pre_scale(zoom, zoom)
-                .pre_translate(-50., -50.);
+                .pre_translate(50., 56. - roll * 4. + land * 2.)
+                .pre_rotate(f.roll_sign * turn * 360.)
+                .pre_scale(zoom + land * 0.05, zoom - land * 0.10)
+                .pre_translate(-50., -56.);
         }
         let stage = self.t;
         let rump = (
@@ -226,9 +328,18 @@ impl Brush<'_> {
             50. + s * (4. + 6. * walk),
             54. + bob + 3. * walk + c * walk * 2.5,
         );
-        let rear_view = c < 0.;
+        let rump = blend(rump, (50. - f.roll_sign * 7., 55.), roll);
+        let chest = blend(
+            (
+                chest.0 + 8. * strike * swat.reach,
+                chest.1 + 8. * swat.reach,
+            ),
+            (50. + f.roll_sign * 6., 49.),
+            roll,
+        );
+        let rear_view = c < 0. || roll > 0.45;
         if !rear_view {
-            self.tail(f, rump, bob, (roll * 3.).min(1.));
+            self.tail(f, rump, bob, roll);
         }
 
         // The two diagonals alternate. While a foot is raised, its local
@@ -254,6 +365,8 @@ impl Brush<'_> {
                 50. + u,
                 PAW_Y + (0.13 + 0.10 * walk) * v - (sign * cos).max(0.) * walk * 9.,
             );
+            let hip = blend(hip, (50. + end * f.roll_sign * 7., 55.), roll);
+            let foot = blend(foot, (50. + end * f.roll_sign * 3., 69.), roll);
             Leg {
                 hip,
                 foot,
@@ -263,28 +376,35 @@ impl Brush<'_> {
             }
         });
         legs.sort_by(|a, b| a.depth.total_cmp(&b.depth));
-        let swat_side = if s < 0. { -1. } else { 1. };
-        let side = (s * 1.7).clamp(-1., 1.);
-        let mut raised = None;
         let mut painted = false;
         for leg in &legs {
-            if !painted && leg.depth >= 0. {
+            if !painted && leg.depth >= 0. && roll < 0.48 {
                 self.torso(chest, rump, walk);
                 painted = true;
             }
-            if leg.front && leg.side == swat_side && lift > 0.01 {
-                raised = Some(leg.hip);
-            } else {
+            if !swat.uses(f.paw, leg.side) || !leg.front {
                 self.leg(leg);
             }
         }
-
+        if !painted {
+            self.torso(chest, rump, walk);
+        }
         let hx = 50. + s * (5.5 + 11. * walk) + f.head_yaw.sin() * 2.5 + wobble * 3.;
         let back = (-c).max(0.) * walk;
         let hy =
             40. + 5. * walk + c * walk * 5.5 - 3. * back + bob * 0.82 - lift + 2. * wobble.abs();
-        let tilt = sin * 2.2 * (1. - walk) + cos * walk * 2.8 + wobble * 11. - lift * side * 8.;
-        let scale = 1. - 0.10 * back;
+        let (hx, hy) = blend(
+            (
+                hx + strike * (swat.reach * 12. - lift * 2.),
+                hy + swat.reach * 13.,
+            ),
+            (50. + f.roll_sign * 9., 60.),
+            roll,
+        );
+        let tilt = sin * 2.2 * (1. - walk) + cos * walk * 2.8 + wobble * 11. - lift * strike * 8.
+            + strike * swat.reach * 13.
+            + roll * f.roll_sign * 103.;
+        let scale = 1. - 0.10 * back - 0.16 * roll;
         self.t = stage
             .pre_translate(hx, hy)
             .pre_rotate(tilt)
@@ -292,10 +412,12 @@ impl Brush<'_> {
         self.head(f, false);
         self.t = stage;
         if rear_view {
-            self.tail(f, rump, bob, (roll * 3.).min(1.));
+            self.tail(f, rump, bob, roll);
         }
-        if let Some((x, y)) = raised {
-            self.swat((x + 5.3 * c * (side - swat_side), y), lift, side);
+        for leg in &legs {
+            if leg.front && swat.uses(f.paw, leg.side) {
+                self.swat(leg, f.paw, &swat);
+            }
         }
         if f.pose == Pose::Dizzy {
             for i in 0..3 {

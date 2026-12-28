@@ -1,17 +1,18 @@
 //! Observe the pointer without capturing, filtering or replaying mouse input.
-use mouse_point::motion::PointerInput;
+use mouse_point::motion::{Paw, PointerInput};
 use std::{cell::Cell, io, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT},
     UI::{
         Input::{
-            KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
             *,
         },
         WindowsAndMessaging::{
             GetCursorInfo, GetCursorPos, LoadCursorW, CURSORINFO, CURSOR_SHOWING, HCURSOR,
             IDC_APPSTARTING, IDC_WAIT, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
-            RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL,
+            RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+            RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
         },
     },
 };
@@ -19,24 +20,50 @@ use windows_sys::Win32::{
 #[derive(Default, Copy, Clone)]
 pub struct Sample {
     pub active: bool,
-    pressed: bool,
+    pressed: u32,
     wheel: bool,
 }
 
 impl Sample {
     fn record(&mut self, flags: u32, moved: bool) {
-        self.pressed |= flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0;
-        self.wheel |= flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0;
-        self.active |= moved || self.pressed || self.wheel || flags & RI_MOUSE_LEFT_BUTTON_UP != 0;
+        const DOWN: u32 =
+            RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN;
+        const UP: u32 =
+            RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP;
+        const WHEEL: u32 = RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL;
+        self.pressed |= flags & DOWN;
+        self.wheel |= flags & WHEEL != 0;
+        self.active |= moved || flags & (UP | DOWN | WHEEL) != 0;
     }
 
     pub fn input(self, busy: bool) -> PointerInput {
         // Only the high bit describes the current physical button. Polling this
         // each frame also recovers a missing release after a desktop switch.
-        let held = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 };
+        let mut held = 0;
+        for (key, flag) in [
+            (VK_LBUTTON, RI_MOUSE_LEFT_BUTTON_DOWN),
+            (VK_RBUTTON, RI_MOUSE_RIGHT_BUTTON_DOWN),
+            (VK_MBUTTON, RI_MOUSE_MIDDLE_BUTTON_DOWN),
+        ] {
+            if unsafe { GetAsyncKeyState(key as i32) } < 0 {
+                held |= flag;
+            }
+        }
+        self.combine(held, busy)
+    }
+
+    fn combine(self, held: u32, busy: bool) -> PointerInput {
+        // A middle click or a left/right chord raises both paws. Include
+        // button-down edges so taps shorter than a frame are still visible.
+        let paw = match held | self.pressed {
+            0 | RI_MOUSE_LEFT_BUTTON_DOWN => Paw::Left,
+            RI_MOUSE_RIGHT_BUTTON_DOWN => Paw::Right,
+            _ => Paw::Both,
+        };
         PointerInput {
-            pressed: self.pressed,
-            held,
+            paw,
+            pressed: self.pressed != 0,
+            held: held != 0,
             scroll: self.wheel,
             busy,
         }
@@ -129,13 +156,45 @@ mod tests {
 
     #[test]
     fn quick_tap_and_release_only_both_wake_the_renderer() {
-        let mut tap = Sample::default();
-        tap.record(RI_MOUSE_LEFT_BUTTON_DOWN, false);
-        tap.record(RI_MOUSE_LEFT_BUTTON_UP, false);
-        assert!(tap.active && tap.pressed);
-        let mut release = Sample::default();
-        release.record(RI_MOUSE_LEFT_BUTTON_UP, false);
-        assert!(release.active && !release.pressed);
+        for (down, up, paw) in [
+            (
+                RI_MOUSE_LEFT_BUTTON_DOWN,
+                RI_MOUSE_LEFT_BUTTON_UP,
+                Paw::Left,
+            ),
+            (
+                RI_MOUSE_RIGHT_BUTTON_DOWN,
+                RI_MOUSE_RIGHT_BUTTON_UP,
+                Paw::Right,
+            ),
+            (
+                RI_MOUSE_MIDDLE_BUTTON_DOWN,
+                RI_MOUSE_MIDDLE_BUTTON_UP,
+                Paw::Both,
+            ),
+        ] {
+            let mut tap = Sample::default();
+            tap.record(down, false);
+            tap.record(up, false);
+            let input = tap.combine(0, false);
+            assert!(tap.active && input.pressed && !input.held);
+            assert_eq!(input.paw, paw);
+            let held = Sample::default().combine(down, false);
+            assert!(held.held && !held.pressed);
+            assert_eq!(held.paw, paw);
+            let mut release = Sample::default();
+            release.record(up, false);
+            assert!(release.active && !release.combine(0, false).pressed);
+        }
+    }
+
+    #[test]
+    fn left_and_right_together_raise_both_paws() {
+        let mut sample = Sample::default();
+        sample.record(RI_MOUSE_RIGHT_BUTTON_DOWN, false);
+        let input = sample.combine(RI_MOUSE_LEFT_BUTTON_DOWN, false);
+        assert!(input.held && input.pressed);
+        assert_eq!(input.paw, Paw::Both);
     }
 
     #[test]

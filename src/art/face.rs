@@ -1,14 +1,14 @@
 use super::*;
 
 impl Brush<'_> {
-    fn ear(&mut self, side: f32, yaw: f32, twitch: f32) {
+    fn ear(&mut self, side: f32, yaw: f32, twitch: f32, folded: f32) {
         let (s, c) = yaw.sin_cos();
         // Offset the bases towards the back of the skull. In profile the
         // nearer ear slides down and forward, overlapping the far ear.
         let depth = -side * s;
         let base = 11.7 * side * c - 3.0 * s;
         let tip = 17.1 * side * c - 4.8 * s + 3.2 * side * s.abs() + twitch * side;
-        let h = -30.5 + 2.8 * depth + twitch.abs() * 0.5;
+        let h = -30.5 + 10. * folded + 2.8 * depth + twitch.abs() * 0.5;
         let w = 7.6 + 1.0 * depth;
         let mut p = PathBuilder::new();
         p.move_to(base - w, -5.);
@@ -46,6 +46,7 @@ impl Brush<'_> {
         let y = 2.8 + 2.4 * look + 3.0 * (c - 0.87);
         let blink = match f.pose {
             Pose::Sleep => 1.,
+            Pose::Roll => ((0.4 - (f.phase - 0.5).abs()) * 10.).clamp(0., 1.),
             Pose::Idle if !icon => (1.6 - (f.phase - 0.49).abs() * 34.).clamp(0., 1.),
             _ => 0.,
         };
@@ -99,8 +100,13 @@ impl Brush<'_> {
         } else {
             0.
         };
+        let folded = if f.pose == Pose::Roll {
+            ((0.42 - (f.phase - 0.5).abs()) * 6.).clamp(0., 1.)
+        } else {
+            0.
+        };
         for d in [1., -1.] {
-            self.ear(d, f.head_yaw, if d < 0. { twitch } else { 0. });
+            self.ear(d, f.head_yaw, if d < 0. { twitch } else { 0. }, folded);
         }
         let saved = self.t;
         self.t = saved.pre_scale(1. - 0.10 * s * s, 1.);

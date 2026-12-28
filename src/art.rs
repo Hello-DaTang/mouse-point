@@ -6,7 +6,7 @@ mod face;
 mod tests;
 
 use crate::motion::{Frame, Pose};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Point,
     RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,

@@ -24,6 +24,8 @@ impl Tray {
         let icon = Surface::icon(Frame {
             center: Point::default(),
             pose: Pose::Idle,
+            paw: Default::default(),
+            roll_sign: 1.,
             yaw: 0.,
             head_yaw: 0.,
             tail_yaw: 0.,

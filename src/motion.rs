@@ -50,10 +50,21 @@ pub enum Pose {
     Sleep,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Paw {
+    #[default]
+    Left,
+    Right,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub center: Point,
     pub pose: Pose,
+    pub paw: Paw,
+    /// Rotation direction fixed when a roll starts, even across a pointer reversal.
+    pub roll_sign: f32,
     /// Radians from screen down (towards the viewer), positive towards the right.
     pub yaw: f32,
     /// Independent head and trailing spine angles in the same coordinate system.
@@ -70,6 +81,7 @@ pub struct Frame {
 /// Clicks and wheel ticks are events. Held and busy are current states.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PointerInput {
+    pub paw: Paw,
     pub pressed: bool,
     pub held: bool,
     pub scroll: bool,
@@ -125,6 +137,8 @@ pub struct Cat {
     placed: bool,
     sit_right: bool,
     turning: bool,
+    roll_queued: bool,
+    lifting_again: bool,
 }
 
 impl Cat {
@@ -133,6 +147,8 @@ impl Cat {
             frame: Frame {
                 center: pointer,
                 pose: Pose::Idle,
+                paw: Paw::Left,
+                roll_sign: 1.,
                 yaw: 0.0,
                 head_yaw: 0.0,
                 tail_yaw: 0.0,
@@ -147,6 +163,8 @@ impl Cat {
             placed: false,
             sit_right: false,
             turning: false,
+            roll_queued: false,
+            lifting_again: false,
         }
     }
 
@@ -325,40 +343,75 @@ impl Cat {
 
     fn animate(&mut self, dt: f32, speed: f32, input: PointerInput, shake: bool) {
         use Pose::*;
-        const SWAT_SECONDS: f32 = 0.32;
+        const RAISE: f32 = 0.16;
+        const STRIKE: f32 = 0.24;
         let f = &mut self.frame;
-        // The paw reaches full height halfway through the stroke. Re-pressing
-        // on the way down mirrors the phase to lift from the current height.
+        // The way up and the strike have different paths. A second tap
+        // during the strike retraces it, so the paw stays on the same arc.
         if input.held || input.pressed {
-            f.phase = if f.pose == Pounce {
-                (f.phase.min(1.0 - f.phase) + dt / SWAT_SECONDS).min(0.5)
-            } else {
-                0.0
-            };
-            f.pose = Pounce;
+            self.roll_queued = false;
+            if f.pose != Pounce || f.paw != input.paw {
+                self.lifting_again = false;
+                f.phase = 0.;
+                f.paw = input.paw;
+                f.pose = Pounce;
+                return;
+            }
+            self.lifting_again = f.phase > 0.5;
+            if !self.lifting_again {
+                f.phase = (f.phase + 0.5 * dt / RAISE).min(0.5);
+                return;
+            }
+        }
+        if self.lifting_again {
+            f.phase = (f.phase - 0.5 * dt / RAISE).max(0.5);
+            self.lifting_again = f.phase > 0.5;
             return;
         }
         // Loop at a gentler pace while Windows is busy. Retain the fractional
         // part across frames, then finish the current turn when the cursor clears.
         if f.pose == Roll && input.busy {
+            self.roll_queued = false;
             f.phase = (f.phase + dt / 0.8).fract();
             return;
         }
+        // A burst of wheel events buys at most one extra turn. Store no
+        // wheel input while the paws are busy, and cancel on a click.
+        if f.pose == Roll && input.scroll {
+            self.roll_queued = true;
+        }
+        let mut elapsed = dt;
+        if f.pose == Pounce && f.phase < 0.5 {
+            let remaining = (1.0 - 2.0 * f.phase) * RAISE;
+            if dt < remaining {
+                f.phase += 0.5 * dt / RAISE;
+                return;
+            }
+            // A quick tap can cross the peak between two animation frames.
+            f.phase = 0.5;
+            elapsed -= remaining;
+        }
         let duration = match f.pose {
-            Pounce => SWAT_SECONDS,
-            Roll => 0.58,
+            Pounce => 2.0 * STRIKE,
+            Roll => 0.64,
             Dizzy if !input.busy => 1.35,
             _ => 0.0,
         };
         // Finish one-shot reactions even if a wheel keeps sending events.
         if duration > 0.0 {
-            f.phase += dt / duration;
+            f.phase += elapsed / duration;
             if f.phase < 1.0 {
+                return;
+            }
+            if f.pose == Roll && self.roll_queued {
+                self.roll_queued = false;
+                f.phase = f.phase.fract();
                 return;
             }
             f.phase = 0.0;
         }
         let next = if input.busy || input.scroll {
+            f.roll_sign = if self.sit_right { -1. } else { 1. };
             Roll
         } else if shake {
             Dizzy
@@ -403,6 +456,7 @@ mod tests {
     }
 
     const HOLD: PointerInput = PointerInput {
+        paw: Paw::Left,
         pressed: false,
         held: true,
         scroll: false,
@@ -410,11 +464,99 @@ mod tests {
     };
 
     const BUSY: PointerInput = PointerInput {
+        paw: Paw::Left,
         pressed: false,
         held: false,
         scroll: false,
         busy: true,
     };
+
+    #[test]
+    fn tap_and_hold_both_keep_the_selected_paw_until_landing() {
+        for paw in [Paw::Left, Paw::Right, Paw::Both] {
+            for held in [false, true] {
+                let mut cat = Cat::new(START);
+                let press = PointerInput {
+                    paw,
+                    pressed: true,
+                    held,
+                    ..Default::default()
+                };
+                cat.step_with_input(0.01, START, SCREEN, 80., press);
+                let sustain = PointerInput {
+                    paw,
+                    held,
+                    ..Default::default()
+                };
+                let f = cat.step_with_input(0.16, START, SCREEN, 80., sustain);
+                assert_eq!((f.pose, f.paw, f.phase), (Pose::Pounce, paw, 0.5));
+                if held {
+                    let mut p = START;
+                    p.x -= 320.;
+                    for _ in 0..30 {
+                        let f = cat.step_with_input(0.04, p, SCREEN, 80., sustain);
+                        assert_eq!((f.pose, f.paw, f.phase), (Pose::Pounce, paw, 0.5));
+                    }
+                }
+                let strike = cat.step(0.12, cat.pointer, SCREEN, 80., false, false);
+                assert_eq!(
+                    (strike.pose, strike.paw, strike.phase),
+                    (Pose::Pounce, paw, 0.75)
+                );
+                assert_eq!(
+                    cat.step(0.12, cat.pointer, SCREEN, 80., false, false).pose,
+                    Pose::Idle
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_burst_queues_only_one_extra_roll_and_keeps_its_direction() {
+        let mut cat = Cat::new(START);
+        let first = cat.step(0.02, START, SCREEN, 80., false, true);
+        assert_eq!(first.pose, Pose::Roll);
+        let target = Point {
+            x: START.x - 300.,
+            ..START
+        };
+        let mut phase = 0.;
+        let mut repeats = 0;
+        for i in 0..31 {
+            let f = cat.step(0.04, target, SCREEN, 80., false, i < 12);
+            assert_eq!(f.pose, Pose::Roll);
+            assert_eq!(f.roll_sign, first.roll_sign);
+            if f.phase < phase {
+                repeats += 1;
+            }
+            phase = f.phase;
+        }
+        assert_eq!(repeats, 1);
+        assert_eq!(
+            cat.step(0.08, target, SCREEN, 80., false, false).pose,
+            Pose::Idle
+        );
+        let next = cat.step(0.04, target, SCREEN, 80., false, true);
+        assert_eq!(next.roll_sign, -first.roll_sign);
+    }
+
+    #[test]
+    fn a_click_cancels_the_queued_roll() {
+        let mut cat = Cat::new(START);
+        for _ in 0..2 {
+            cat.step(0.04, START, SCREEN, 80., false, true);
+        }
+        let press = cat.step(0.04, START, SCREEN, 80., true, false);
+        assert_eq!(press.pose, Pose::Pounce);
+        for _ in 0..30 {
+            assert_ne!(tick(&mut cat, START).pose, Pose::Roll);
+        }
+        cat.step(0.04, START, SCREEN, 80., false, true);
+        for _ in 0..41 {
+            tick(&mut cat, START);
+        }
+        assert_eq!(cat.frame.pose, Pose::Idle);
+    }
 
     #[test]
     fn busy_cursor_wakes_the_cat_loops_and_finishes_upright() {
@@ -452,9 +594,9 @@ mod tests {
             cat.step_with_input(0.04, START, SCREEN, 80., held);
         }
         assert_eq!((cat.frame.pose, cat.frame.phase), (Pose::Pounce, 0.5));
-        let dropping = cat.step_with_input(0.08, START, SCREEN, 80., BUSY);
+        let dropping = cat.step_with_input(0.12, START, SCREEN, 80., BUSY);
         assert_eq!((dropping.pose, dropping.phase), (Pose::Pounce, 0.75));
-        let back = cat.step_with_input(0.08, START, SCREEN, 80., BUSY);
+        let back = cat.step_with_input(0.12, START, SCREEN, 80., BUSY);
         assert_eq!((back.pose, back.phase), (Pose::Roll, 0.0));
     }
 
@@ -513,20 +655,35 @@ mod tests {
     fn short_click_completes_and_repress_reverses_the_descent() {
         let mut cat = Cat::new(START);
         cat.step(0.016, START, SCREEN, 80., true, false);
-        let next = |cat: &mut Cat| cat.step(0.08, START, SCREEN, 80., false, false);
-        for phase in [0.25, 0.5, 0.75] {
-            let f = next(&mut cat);
+        let next = |cat: &mut Cat, dt| cat.step(dt, START, SCREEN, 80., false, false);
+        for (dt, phase) in [(0.08, 0.25), (0.08, 0.5), (0.12, 0.75)] {
+            let f = next(&mut cat, dt);
             assert_eq!((f.pose, f.phase), (Pose::Pounce, phase));
         }
-        assert_eq!(next(&mut cat).pose, Pose::Idle);
+        assert_eq!(next(&mut cat, 0.12).pose, Pose::Idle);
         cat.step_with_input(0.016, START, SCREEN, 80., HOLD);
         cat.step_with_input(0.16, START, SCREEN, 80., HOLD);
-        assert_eq!(next(&mut cat).phase, 0.75);
+        assert_eq!(next(&mut cat, 0.12).phase, 0.75);
         let rising = cat.step_with_input(0.04, START, SCREEN, 80., HOLD);
-        assert_eq!(rising.phase, 0.375);
+        assert_eq!(rising.phase, 0.625);
         assert_eq!(
             cat.step_with_input(0.04, START, SCREEN, 80., HOLD).phase,
             0.5
+        );
+    }
+
+    #[test]
+    fn a_second_quick_tap_lifts_even_after_release() {
+        let mut cat = Cat::new(START);
+        cat.step_with_input(0.01, START, SCREEN, 80., HOLD);
+        cat.step_with_input(0.16, START, SCREEN, 80., HOLD);
+        assert_eq!(cat.step(0.12, START, SCREEN, 80., false, false).phase, 0.75);
+        assert_eq!(cat.step(0.04, START, SCREEN, 80., true, false).phase, 0.625);
+        assert_eq!(cat.step(0.04, START, SCREEN, 80., false, false).phase, 0.5);
+        assert_eq!(cat.step(0.12, START, SCREEN, 80., false, false).phase, 0.75);
+        assert_eq!(
+            cat.step(0.12, START, SCREEN, 80., false, false).pose,
+            Pose::Idle
         );
     }
 

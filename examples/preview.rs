@@ -113,6 +113,7 @@ fn main() -> io::Result<()> {
             }
         }
         let input = PointerInput {
+            paw: Default::default(),
             pressed: CLICKS.contains(&n),
             held: HOLD.contains(&n),
             busy: BUSY.contains(&n),
