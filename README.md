@@ -6,15 +6,17 @@
 
 移动鼠标，黑猫会跟着走，距离拉大时会跑起来。左键让它挥爪，滚动滚轮让它打滚，快速来回摇鼠标会让它晕头转向。停下约 5 秒，它就会趴下睡觉。
 
-## 运行
+## 下载与运行
 
-1. 登录 GitHub，打开 [Windows 构建记录](https://github.com/Hello-DaTang/mouse-point/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess)，选择最近一次成功的构建。
-2. 在页面底部的 **Artifacts** 下载 **mouse-point-windows-x64**，解压后双击 `mouse-point.exe`。程序适用于 Windows 10 1803 及更新版本的 x64 系统，包含 Windows 11。
-3. 找到任务栏通知区域的猫头像。左键暂停或继续，右键打开菜单，可切换小、中、大三档尺寸，开启省电模式或退出。图标可能收在托盘的上拉菜单里。
+**[下载 Windows x64 单文件版](https://github.com/Hello-DaTang/mouse-point/releases/latest/download/mouse-point.exe)** · [ZIP 压缩包](https://github.com/Hello-DaTang/mouse-point/releases/latest/download/mouse-point-windows-x64.zip) · [版本说明](https://github.com/Hello-DaTang/mouse-point/releases/latest)
+
+支持 Windows 10 1803 及以上版本和 Windows 11（x64）。双击 `mouse-point.exe` 即可运行，无需安装。升级时先从托盘退出旧版，再替换程序。
+
+在任务栏通知区域找到猫头像，左键暂停或继续，右键调整大小、切换省电模式或退出。图标可能收在托盘的上拉菜单里。
 
 程序以普通用户权限运行，单实例、单进程，保留系统指针。设置仅在本次运行期间有效。退出后可以直接删除文件。
 
-发布包未做代码签名。解压后可在 PowerShell 里用 `Get-FileHash .\mouse-point.exe` 核对构建日志和压缩包内的 `SHA256SUMS.txt`。
+程序未做代码签名。可在 PowerShell 里运行 `Get-FileHash .\mouse-point.exe`，将结果与[对应版本的 SHA-256 校验值](https://github.com/Hello-DaTang/mouse-point/releases/latest/download/SHA256SUMS.txt)比对。
 
 ## 跟随与性能
 
