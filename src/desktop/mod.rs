@@ -257,7 +257,7 @@ impl Scene {
         }
         Ok(match frame.pose {
             Pose::Sleep => 4,
-            Pose::Idle => 12,
+            Pose::Idle if !cat.is_turning() => 12,
             _ if eco => 30,
             _ => 60,
         })

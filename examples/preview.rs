@@ -1,6 +1,6 @@
 //! Recreate the README preview from the same movement and pixels used on Windows.
 //! Run in Bash or PowerShell 7.4+ (binary stdout):
-//! cargo run --quiet --release --example preview | ffmpeg -f rawvideo -pixel_format rgb24 -video_size 580x176 -framerate 25 -i - -filter_complex "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" -loop 0 preview.gif
+//! cargo run --quiet --release --example preview | ffmpeg -f rawvideo -pixel_format rgb24 -video_size 616x336 -framerate 25 -i - -filter_complex "split[a][b];[a]palettegen=stats_mode=diff:max_colors=128[p];[b][p]paletteuse=dither=none" -loop 0 preview.gif
 use mouse_point::{
     art::render,
     motion::{Bounds, Cat, Point, PointerInput},
@@ -8,32 +8,35 @@ use mouse_point::{
 use std::io::{self, Write};
 use tiny_skia::{FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-const WIDTH: u32 = 580;
-const HEIGHT: u32 = 176;
-const SIDE: u32 = 104;
+const WIDTH: u32 = 616;
+const HEIGHT: u32 = 336;
+const SIDE: u32 = 152;
+const FRAMES: i32 = 297;
+const WARMUP: i32 = 60;
 const DT: f32 = 1.0 / 25.0;
-const CLICKS: [i32; 2] = [39, 131];
-const HOLD: std::ops::Range<i32> = CLICKS[1]..159;
-const BUSY: std::ops::Range<i32> = 74..110;
+const CLICKS: [i32; 2] = [99, 188];
+const HOLD: std::ops::Range<i32> = CLICKS[1]..219;
+const BUSY: std::ops::Range<i32> = 140..176;
 
 fn pointer(n: i32) -> Point {
     let ease = |start, end| {
         let u = ((n - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);
         u * u * (3.0 - 2.0 * u)
     };
-    let a = ease(13, 31);
-    let b = ease(56, 71);
-    let c = ease(110, 120);
-    let drag = ease(139, 147) - ease(147, 156);
-    let wake = ease(230, 235) - ease(235, 240);
-    let arc = |t: f32| t * (1.0 - t);
+    // Stagger the horizontal and vertical turns to trace a broad oval.
+    let x = 388. + 151. * ease(8, 29) - 350. * ease(29, 60) + 332. * ease(60, 96);
+    let y =
+        84. + 65. * ease(8, 18) - 131. * ease(18, 43) + 151. * ease(43, 77) - 100. * ease(77, 96);
+    let dash = ease(110, 118);
+    let return_to_center = ease(119, 132);
+    let drag = ease(195, 208);
+    let home = ease(223, 232);
+    let settle = ease(232, 245);
+    let wake = ease(278, 288);
     Point {
-        x: 352.0 + 106.0 * a - 372.0 * b + 266.0 * c + 70.0 * drag,
-        y: 42.0 + 16.0 * a - 27.0 * b + 11.0 * c
-            - 72.0 * arc(a)
-            - 70.0 * arc(b)
-            - 48.0 * arc(c)
-            - 12.0 * wake,
+        x: x - 474. * dash + 169. * return_to_center - 146. * drag + 446. * home - 156. * settle
+            + 28. * wake,
+        y: y - 100. * dash * (1. - dash) + 46. * drag - 49. * home + 18. * wake,
     }
 }
 
@@ -95,23 +98,18 @@ fn main() -> io::Result<()> {
         bottom: HEIGHT as f32 - half,
     };
     let mut bg = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    for (i, pixel) in bg.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = i as u32 % WIDTH;
-        let y = i as u32 / WIDTH;
-        let t = (x + y) as f32 / (WIDTH + HEIGHT) as f32;
-        pixel.copy_from_slice(&[(255.0 - 40.0 * t) as u8, 247, (225.0 + 15.0 * t) as u8, 255]);
-    }
+    bg.fill(tiny_skia::Color::from_rgba8(249, 245, 235, 255));
     let mut sprite = Pixmap::new(SIDE, SIDE).unwrap();
-    let mut cat = Cat::new(pointer(0));
+    let mut cat = Cat::new(pointer(FRAMES - WARMUP));
     let mut rgb = vec![0; (WIDTH * HEIGHT * 3) as usize];
-    // Replay the last few frames first so the loop joins cleanly.
-    for i in -20..250_i32 {
-        let n = i.rem_euclid(250);
+    // Replay the final turn, nap and wake-up first so the loop joins cleanly.
+    for i in -WARMUP..FRAMES {
+        let n = i.rem_euclid(FRAMES);
         let p = pointer(n);
-        if n == 165 {
-            // Skip one full idle cycle before the nap.
-            for _ in 0..25 {
-                cat.step(0.125, p, bounds, SIDE as f32, false, false);
+        if n == 256 {
+            // Skip the wait before sleep.
+            for _ in 0..20 {
+                cat.step(0.25, p, bounds, SIDE as f32, false, false);
             }
         }
         let input = PointerInput {

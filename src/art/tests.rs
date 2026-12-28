@@ -1,0 +1,106 @@
+use super::*;
+use crate::motion::Point;
+
+#[test]
+fn planted_paws_push_back_in_both_directions() {
+    // Check the actual sprite, at both profile angles. At mid-step
+    // only the two planted paws reach this row. The shadow is translucent.
+    for pose in [Pose::Walk, Pose::Run] {
+        for yaw in [-PI * 0.5, PI * 0.5] {
+            let contacts = |phase| {
+                let frame = Frame {
+                    center: Point::default(),
+                    pose,
+                    yaw,
+                    head_yaw: yaw,
+                    tail_yaw: yaw,
+                    stride: 1.,
+                    phase,
+                    look_y: 0.,
+                };
+                let mut pixels = vec![0; 100 * 100 * 4];
+                render(&mut pixels, 100, frame, false);
+                let start = PAW_Y as usize * 100;
+                let row = &pixels.as_chunks::<4>().0[start..start + 100];
+                let left = row.iter().position(|p| p[3] > 128).unwrap();
+                let right = row.iter().rposition(|p| p[3] > 128).unwrap();
+                [left, right]
+            };
+            // Each half-cycle plants the opposite diagonal pair.
+            for mid in [0.0_f32, 0.5] {
+                let before = contacts((mid - 1. / 12.).rem_euclid(1.));
+                let after = contacts(mid + 1. / 12.);
+                for (x0, x1) in before.into_iter().zip(after) {
+                    assert!(
+                        if yaw < 0. { x1 > x0 } else { x1 < x0 },
+                        "{pose:?} yaw={yaw} phase={mid}: {x0} -> {x1}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_pose_draws_a_premultiplied_sprite_on_a_clear_background() {
+    use Pose::*;
+    for pose in [Idle, Walk, Run, Pounce, Roll, Dizzy, Sleep] {
+        let mut pixels = vec![255; 80 * 80 * 4];
+        for n in 0..16 {
+            let frame = Frame {
+                center: Point::default(),
+                pose,
+                yaw: n as f32 * TAU / 16.,
+                head_yaw: n as f32 * TAU / 16.,
+                tail_yaw: n as f32 * TAU / 16.,
+                stride: if matches!(pose, Walk | Run) { 1. } else { 0. },
+                phase: n as f32 / 16.,
+                look_y: if n < 8 { -1. } else { 1. },
+            };
+            render(&mut pixels, 80, frame, false);
+            let data = pixels.as_chunks::<4>().0;
+            assert!(data.iter().any(|p| p[3] == 255));
+            assert!(
+                data.iter()
+                    .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]),
+                "{pose:?}, {n}"
+            );
+            assert!(
+                data.as_chunks::<80>().0.iter().enumerate().all(|(y, row)| {
+                    if y == 0 || y == 79 {
+                        row.iter().all(|p| p[3] == 0)
+                    } else {
+                        row[0][3] == 0 && row[79][3] == 0
+                    }
+                }),
+                "clipped {pose:?}, {n}"
+            );
+            assert_eq!(data.last(), Some(&[0; 4]));
+        }
+    }
+}
+
+#[test]
+fn eyes_turn_out_of_view_one_at_a_time() {
+    let mut pixels = vec![0; 112 * 112 * 4];
+    for (yaw, expected) in [(0., 2), (0.46, 2), (PI / 2., 1), (-PI / 2., 1), (PI, 0)] {
+        let frame = Frame {
+            center: Point::default(),
+            pose: Pose::Walk,
+            yaw,
+            head_yaw: yaw,
+            tail_yaw: yaw,
+            stride: 1.,
+            phase: 0.,
+            look_y: 0.,
+        };
+        render(&mut pixels, 112, frame, false);
+        // Count distinct columns of amber iris, ignoring the dark pupils.
+        let mut columns = [false; 112];
+        for (i, &[b, g, r, _]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            columns[i % 112] |= r > 190 && g > 120 && b < 145;
+        }
+        let groups = columns.split(|x| !x).filter(|run| !run.is_empty()).count();
+        assert_eq!(groups, expected, "head angle {yaw}");
+    }
+}

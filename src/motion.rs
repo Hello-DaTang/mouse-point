@@ -1,5 +1,7 @@
 //! Time-based movement in physical desktop coordinates. No window handles or clocks here.
 
+use std::f32::consts::{PI, TAU};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub x: f32,
@@ -52,7 +54,13 @@ pub enum Pose {
 pub struct Frame {
     pub center: Point,
     pub pose: Pose,
-    pub facing_left: bool,
+    /// Radians from screen down (towards the viewer), positive towards the right.
+    pub yaw: f32,
+    /// Independent head and trailing spine angles in the same coordinate system.
+    pub head_yaw: f32,
+    pub tail_yaw: f32,
+    /// Blend between the seated (0) and moving (1) stance.
+    pub stride: f32,
     /// One animation cycle, in [0, 1).
     pub phase: f32,
     /// Gaze relative to the head, from -1 (up) to 1 (down).
@@ -116,6 +124,7 @@ pub struct Cat {
     shake: Shake,
     placed: bool,
     sit_right: bool,
+    turning: bool,
 }
 
 impl Cat {
@@ -124,7 +133,10 @@ impl Cat {
             frame: Frame {
                 center: pointer,
                 pose: Pose::Idle,
-                facing_left: false,
+                yaw: 0.0,
+                head_yaw: 0.0,
+                tail_yaw: 0.0,
+                stride: 0.0,
                 phase: 0.0,
                 look_y: 0.0,
             },
@@ -134,7 +146,13 @@ impl Cat {
             shake: Shake::default(),
             placed: false,
             sit_right: false,
+            turning: false,
         }
+    }
+
+    /// Keep rendering at movement speed until the cat finishes turning and sitting.
+    pub fn is_turning(&self) -> bool {
+        self.turning || (self.frame.pose == Pose::Idle && self.frame.stride > 0.0)
     }
 
     /// Advance by `dt` seconds with discrete click and wheel events.
@@ -181,17 +199,31 @@ impl Cat {
         } else {
             self.quiet + dt
         };
-        self.follow(dt, bounds, size, if moved { delta.x } else { 0.0 });
+        let relocate = !self.placed || bounds.constrain(self.frame.center) != self.frame.center;
+        self.follow(
+            dt,
+            bounds,
+            size,
+            if moved { delta.x } else { 0.0 },
+            relocate,
+        );
         let shake = self.shake.update(dt, self.pointer, size);
         self.animate(dt, self.velocity.length() / size, input, shake);
+        let f = &mut self.frame;
+        f.stride = match f.pose {
+            Pose::Walk | Pose::Run => (f.stride + 10.0 * dt).min(1.0),
+            // Decrease the square root linearly for a soft landing in 1/8 s.
+            Pose::Idle if !relocate => (f.stride.sqrt() - 8.0 * dt).max(0.0).powi(2),
+            _ => 0.0,
+        };
+        self.turn(dt, relocate);
         self.frame
     }
 
-    fn follow(&mut self, dt: f32, bounds: Bounds, size: f32, pointer_dx: f32) {
+    fn follow(&mut self, dt: f32, bounds: Bounds, size: f32, pointer_dx: f32, relocate: bool) {
         let p = self.pointer;
         let f = &mut self.frame;
         let distance = p.delta(f.center);
-        let relocate = !self.placed || bounds.constrain(f.center) != f.center;
 
         // Leave room for the arrow and text. Change sides only after the
         // pointer crosses the cat, or when forced by the edge of the monitor.
@@ -240,15 +272,55 @@ impl Cat {
             spring(&mut f.center.y, &mut self.velocity.y, target.y);
             f.center = bounds.constrain(f.center);
         }
-        // Face the direction of travel even when slowly backing away from
-        // the pointer. Turn back to watch it once stationary.
-        if self.velocity.x.abs() > size * 0.32 {
-            f.facing_left = self.velocity.x < 0.0;
-        } else if self.velocity.x.abs() < size * 0.12 {
-            f.facing_left = self.sit_right;
-        }
         let gaze = ((p.y - f.center.y) / size * 1.5).clamp(-1.0, 1.0);
         f.look_y += (gaze - f.look_y) * (1.0 - (-14.0 * dt).exp());
+    }
+
+    fn turn(&mut self, dt: f32, relocate: bool) {
+        let f = &mut self.frame;
+        let (yaw, head) = if matches!(f.pose, Pose::Walk | Pose::Run) {
+            // Orient the feet along the spring's actual travel. In profile the
+            // face turns slightly towards us, with no bias when going straight up.
+            let direction = self.velocity.x.atan2(self.velocity.y);
+            (direction, direction - 0.36 * direction.sin())
+        } else {
+            // Watch the pointer in three-quarter view, including during a swat.
+            let side = if self.sit_right { -1.0 } else { 1.0 };
+            (0.8 * side, 0.46 * side)
+        };
+        if relocate {
+            f.yaw = yaw;
+            f.head_yaw = head;
+            f.tail_yaw = yaw;
+            self.turning = false;
+            return;
+        }
+
+        // Keep all three joints on the same arc at the -pi/pi seam. For an
+        // exact left/right reversal prefer turning through the front.
+        let delta = yaw - f.yaw;
+        if delta.abs() > PI + 0.001 {
+            let shift = TAU.copysign(delta);
+            f.yaw += shift;
+            f.head_yaw += shift;
+            f.tail_yaw += shift;
+        }
+        let approach = |from: f32, to: f32, gain: f32, rate: f32| {
+            let error = to - from;
+            if error.abs() < 0.001 {
+                return to;
+            }
+            let step = error * (1.0 - (-gain * dt).exp());
+            from + step.clamp(-rate * dt, rate * dt)
+        };
+        // Lead with the head and let the tail follow the hips. Bound the
+        // relative angles even when rapidly reversing direction mid-turn.
+        f.yaw = approach(f.yaw, yaw, 17.0, 16.0);
+        f.head_yaw = approach(f.head_yaw, head, 25.0, 23.0).clamp(f.yaw - 0.75, f.yaw + 0.75);
+        f.tail_yaw = approach(f.tail_yaw, f.yaw, 10.0, 16.0).clamp(f.yaw - 0.8, f.yaw + 0.8);
+        self.turning = (yaw - f.yaw).abs() > 0.02
+            || (head - f.head_yaw).abs() > 0.02
+            || (yaw - f.tail_yaw).abs() > 0.02;
     }
 
     fn animate(&mut self, dt: f32, speed: f32, input: PointerInput, shake: bool) {
@@ -502,10 +574,12 @@ mod tests {
             false,
             false,
         );
-        assert!(f.facing_left && f.center.x >= left.left && f.center.x < left.right);
+        assert!(f.yaw.sin() < 0.0 && f.center.x >= left.left && f.center.x < left.right);
+        assert!(!cat.is_turning());
         assert_eq!(f.center.y, left.bottom);
         let f = tick(&mut cat, Point { x: 1919.0, y: 0.0 });
-        assert!(!f.facing_left && f.center.x <= SCREEN.right && f.center.y >= SCREEN.top);
+        assert!(f.yaw.sin() > 0.0 && f.center.x <= SCREEN.right && f.center.y >= SCREEN.top);
+        assert!(!cat.is_turning());
     }
 
     #[test]
@@ -518,11 +592,106 @@ mod tests {
             f = tick(&mut cat, p);
         }
         assert_eq!(f.pose, Pose::Walk);
-        assert!(f.facing_left);
+        assert!(f.yaw.sin() < -0.99);
+        let mut turning_at_rest = false;
         for _ in 0..60 {
             f = tick(&mut cat, p);
+            turning_at_rest |= f.pose == Pose::Idle && cat.is_turning();
         }
-        assert!(!f.facing_left && f.center.x < p.x);
+        assert!(turning_at_rest && !cat.is_turning());
+        assert!(f.yaw.sin() > 0.0 && f.center.x < p.x);
+        assert!(f.head_yaw > 0.0 && f.head_yaw < f.yaw);
+        assert!((f.yaw - f.tail_yaw).abs() < 0.01);
+    }
+
+    #[test]
+    fn reversal_passes_through_the_front_head_first() {
+        for fps in [30, 60] {
+            let dt = 1.0 / fps as f32;
+            let mut cat = Cat::new(START);
+            let mut p = START;
+            let mut f = tick(&mut cat, p);
+            for _ in 0..fps / 2 {
+                p.x += 240.0 * dt;
+                f = cat.step(dt, p, SCREEN, 80.0, false, false);
+            }
+            assert!(f.yaw.sin() > 0.99);
+            let mut front = false;
+            for _ in 0..fps / 2 {
+                p.x -= 240.0 * dt;
+                let old = f;
+                f = cat.step(dt, p, SCREEN, 80.0, false, false);
+                assert!((f.yaw - old.yaw).abs() <= 16.01 * dt);
+                if f.yaw.abs() < 0.3 {
+                    assert!(f.head_yaw < f.yaw && f.yaw < f.tail_yaw);
+                    front = true;
+                }
+            }
+            assert!(front && f.yaw.sin() < -0.99);
+        }
+    }
+
+    #[test]
+    fn vertical_motion_shows_back_and_front() {
+        let mut cat = Cat::new(START);
+        let mut p = START;
+        let mut f = tick(&mut cat, p);
+        for direction in [-1., 1.] {
+            for _ in 0..40 {
+                p.y += direction * 5.0;
+                f = tick(&mut cat, p);
+            }
+            assert!(f.yaw.cos() * direction > 0.99);
+            assert!(f.head_yaw.cos() * direction > 0.99);
+        }
+    }
+
+    #[test]
+    fn standing_and_sitting_blend_at_both_frame_rates() {
+        for fps in [30, 60] {
+            let mut cat = Cat::new(START);
+            let mut p = START;
+            let dt = 1.0 / fps as f32;
+            let mut f = tick(&mut cat, p);
+            assert_eq!(f.stride, 0.);
+            for n in 0..fps / 2 {
+                p.x += 480. * dt;
+                f = cat.step(dt, p, SCREEN, 80., false, false);
+                if n == 0 {
+                    assert!(f.stride > 0. && f.stride < 1.);
+                }
+            }
+            assert_eq!(f.stride, 1.);
+            let mut sitting = false;
+            for _ in 0..fps {
+                let last = f.stride;
+                f = cat.step(dt, p, SCREEN, 80., false, false);
+                assert!(f.stride <= last);
+                if f.pose == Pose::Idle && f.stride > 0. {
+                    assert!(cat.is_turning());
+                    sitting = true;
+                }
+            }
+            assert!(sitting && f.stride == 0. && !cat.is_turning());
+        }
+    }
+
+    #[test]
+    fn a_full_turn_keeps_all_joints_together_across_the_angle_seam() {
+        let mut cat = Cat::new(START);
+        cat.frame.pose = Pose::Run;
+        for n in 0..=120 {
+            let target = TAU * n as f32 / 120.0;
+            cat.velocity = Point {
+                x: target.sin(),
+                y: target.cos(),
+            };
+            cat.turn(1.0 / 60.0, false);
+            let f = cat.frame;
+            assert!((target - f.yaw).cos() > 0.95);
+            assert!((f.head_yaw - f.yaw).abs() < 0.75);
+            assert!((f.tail_yaw - f.yaw).abs() < 0.8);
+        }
     }
 
     #[test]
@@ -536,7 +705,10 @@ mod tests {
                 p.x = start + direction * 285.0 * t * t * (3.0 - 2.0 * t);
                 let f = cat.step(0.04, p, SCREEN, 80.0, false, false);
                 assert!((f.center.x - x) * direction >= 0.0);
-                assert_eq!(f.facing_left, direction < 0.0);
+                // Allow the initial turn away from the screen edge.
+                if n >= 3 {
+                    assert!(f.yaw.sin() * direction > 0.0);
+                }
                 x = f.center.x;
             }
         }
