@@ -93,18 +93,22 @@ pub struct PointerInput {
 }
 
 /// Measure complete strokes between peaks, not per-frame pointer deltas.
-/// A small reversal is ignored until it has travelled a quarter of the cat's
-/// width. Both gentle and hard shakes require four matching reversals.
+/// Most shakes earn a twirl. Only a streak of wide, fast reversals
+/// makes the cat fall over.
 #[derive(Default)]
 struct Shake {
     origin: Point,
     tip: Point,
     turns: u8,
-    hard: bool,
+    hard_turns: u8,
     elapsed: f32,
 }
 
 impl Shake {
+    const TURN_WINDOW: f32 = 0.28;
+    const HARD_WINDOW: f32 = 0.15;
+    const HARD_DISTANCE: f32 = 4.0; // In cat widths, including DPI scaling.
+
     fn new(pointer: Point) -> Self {
         Self {
             origin: pointer,
@@ -139,28 +143,40 @@ impl Shake {
             self.tip = pointer;
             return None;
         }
-        let distance = reverse.length();
-        if distance < min {
+        // Wait for actual backtracking along the stroke. A fast hand can
+        // drift sideways at a peak, especially when sampled at 30 fps.
+        let backtrack = (length * 0.125).clamp(min, 2. * min);
+        if -dot < backtrack * length {
             return None;
         }
 
-        // Reset on a pause or a broad curve. Classify the completed stroke
-        // at its peak so a large sweep never first looks like a gentle shake.
-        let hard = length >= 0.7 * size;
-        if self.elapsed > 0.24 || dot > -0.8 * distance * length {
-            self.turns = 0;
-        } else if hard != self.hard {
-            self.turns = 1;
-        } else {
-            self.turns += 1;
-        }
-        self.hard = hard;
+        let elapsed = self.elapsed;
         self.elapsed = 0.;
         self.origin = self.tip;
         self.tip = pointer;
-        if self.turns == 4 {
+        if elapsed > Self::TURN_WINDOW || dot > -0.8 * reverse.length() * length {
             self.turns = 0;
-            Some(if hard { Pose::Dizzy } else { Pose::Purr })
+            self.hard_turns = 0;
+            return None;
+        }
+
+        // An uneven stroke still counts towards a twirl. A single long
+        // sweep cannot make an otherwise gentle shake cause a fall.
+        self.turns += 1;
+        if length >= Self::HARD_DISTANCE * size && elapsed <= Self::HARD_WINDOW {
+            self.hard_turns += 1;
+        } else {
+            self.hard_turns = 0;
+        }
+        if self.hard_turns == 4 {
+            self.turns = 0;
+            self.hard_turns = 0;
+            Some(Pose::Dizzy)
+        } else if self.turns >= 3 && self.hard_turns < 2 {
+            // Wait out a possible hard shake, including a half-width
+            // first stroke if the pointer started between the two peaks.
+            self.turns = 0;
+            Some(Pose::Purr)
         } else {
             None
         }
@@ -265,7 +281,7 @@ impl Cat {
             relocate,
         );
         let shake = if relocate
-            || self.quiet > 0.24
+            || self.quiet > Shake::TURN_WINDOW
             || input.held
             || input.pressed
             || input.scroll
@@ -1080,10 +1096,15 @@ mod tests {
     #[test]
     fn shake_uses_stroke_amplitude_across_frame_rates() {
         for fps in [30, 60, 120] {
-            for (distance, reaction) in [(28., Pose::Purr), (96., Pose::Dizzy)] {
+            for (distance, reaction) in [
+                (28., Pose::Purr),
+                (96., Pose::Purr),
+                (240., Pose::Purr),
+                (400., Pose::Dizzy),
+            ] {
                 let mut cat = Cat::new(START);
                 tick(&mut cat, START);
-                let frames = fps / 6;
+                let frames = fps / 10;
                 let mut p = START;
                 for i in 0..6 {
                     for _ in 0..frames {
@@ -1113,7 +1134,7 @@ mod tests {
     fn hard_shake_supersedes_a_purr_and_click_interrupts_the_fall() {
         let mut cat = Cat::new(START);
         tick(&mut cat, START);
-        for (distance, pose) in [(28., Pose::Purr), (96., Pose::Dizzy)] {
+        for (distance, pose) in [(96., Pose::Purr), (400., Pose::Dizzy)] {
             for n in 0..6 {
                 let p = if n % 2 == 0 {
                     Point {
@@ -1144,7 +1165,7 @@ mod tests {
             };
             assert_eq!(detector.update(1. / 60., p, 80.), None);
         }
-        for (distance, dt) in [(8., 0.06), (34., 0.28)] {
+        for (distance, dt) in [(8., 0.06), (34., 0.31)] {
             let mut detector = Shake::new(START);
             for i in 0..24 {
                 let p = Point {
@@ -1157,21 +1178,105 @@ mod tests {
     }
 
     #[test]
-    fn only_rapid_reversals_cause_dizziness() {
-        for (wait, expected) in [(4, true), (20, false)] {
+    fn only_wide_and_rapid_reversals_cause_dizziness() {
+        for (wait, expected) in [(6, Some(Pose::Dizzy)), (12, Some(Pose::Purr)), (20, None)] {
             let mut cat = Cat::new(START);
             tick(&mut cat, START);
+            let mut reaction = None;
             for i in 0..5 {
-                let y = START.y + if i % 2 == 0 { 80.0 } else { 0.0 };
+                let y = START.y + if i % 2 == 0 { 400.0 } else { 0.0 };
                 for _ in 0..wait {
-                    tick(&mut cat, Point { y, ..START });
+                    let pose = tick(&mut cat, Point { y, ..START }).pose;
+                    if matches!(pose, Pose::Purr | Pose::Dizzy) {
+                        assert_eq!(Some(pose), expected);
+                        reaction = Some(pose);
+                    }
                 }
             }
-            assert_eq!(cat.frame.pose == Pose::Dizzy, expected);
+            assert_eq!(reaction, expected);
             for _ in 0..150 {
                 tick(&mut cat, START);
             }
             assert_eq!(tick(&mut cat, START).pose, Pose::Idle);
+        }
+    }
+
+    #[test]
+    fn three_uneven_reversals_are_enough_to_twirl() {
+        let mut detector = Shake::new(START);
+        for (i, offset) in [120., -300., -180., -260.].into_iter().enumerate() {
+            let x = START.x + offset;
+            let pose = detector.update(0.12, Point { x, ..START }, 80.);
+            assert_eq!(pose, (i == 3).then_some(Pose::Purr));
+        }
+    }
+
+    #[test]
+    fn shake_thresholds_scale_and_require_consecutive_hard_turns() {
+        for size in [56., 80., 112., 160.] {
+            for (distance, dt, expected) in [
+                (4. * size - 1., 0.10, Pose::Purr),
+                (4. * size, 0.15, Pose::Dizzy),
+                (5. * size, 0.18, Pose::Purr),
+                (size, 0.26, Pose::Purr),
+            ] {
+                let mut detector = Shake::new(START);
+                let mut reactions = Vec::new();
+                // Begin midway between the two peaks, like a real shake.
+                for i in 0..6 {
+                    let x = START.x
+                        + if i % 2 == 0 {
+                            distance * 0.5
+                        } else {
+                            -distance * 0.5
+                        };
+                    if let Some(pose) = detector.update(dt, Point { x, ..START }, size) {
+                        reactions.push(pose);
+                    }
+                }
+                assert_eq!(
+                    reactions,
+                    [expected],
+                    "size={size}, distance={distance}, dt={dt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_fast_swings_do_not_build_up_to_a_fall() {
+        let mut detector = Shake::new(START);
+        let mut purred = false;
+        for offset in [400., 0., 100., -300., 100., 0.]
+            .into_iter()
+            .cycle()
+            .take(18)
+        {
+            let x = START.x + offset;
+            let pose = detector.update(0.10, Point { x, ..START }, 80.);
+            assert_ne!(pose, Some(Pose::Dizzy));
+            purred |= pose == Some(Pose::Purr);
+        }
+        assert!(purred);
+    }
+
+    #[test]
+    fn side_drift_at_the_peaks_does_not_break_a_shake_in_eco_mode() {
+        for (width, expected) in [(160., Pose::Purr), (480., Pose::Dizzy)] {
+            let mut cat = Cat::new(START);
+            for i in 0..=18 {
+                // A slightly elliptical 5 Hz shake sampled at 30 fps.
+                let phase = TAU * i as f32 / 6.;
+                let p = Point {
+                    x: START.x + (width * 0.5 * phase.sin()).round(),
+                    y: START.y + (width * 0.04 * phase.cos()).round(),
+                };
+                let f = cat.step(1. / 30., p, SCREEN, 80., false, false);
+                if matches!(f.pose, Pose::Purr | Pose::Dizzy) {
+                    assert_eq!(f.pose, expected);
+                }
+            }
+            assert_eq!(cat.frame.pose, expected);
         }
     }
 }

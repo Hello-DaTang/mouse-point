@@ -25,8 +25,8 @@ fn pointer(lane: usize, n: i32) -> Point {
     };
     let dy = match lane {
         1 if n == 90 => 16., // Wake after a short nap.
-        2 if shake(7, 3) => 56.,
-        3 if shake(55, 2) => 144.,
+        2 if shake(10, 3) => 160.,
+        3 if shake(55, 2) => 720.,
         // Keep the last two cats awake between demonstrations.
         2 if n == 79 => 5.,
         3 if n == 120 => 5.,
