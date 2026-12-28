@@ -3,7 +3,7 @@
 //! cargo run --quiet --release --example preview | ffmpeg -f rawvideo -pixel_format rgb24 -video_size 580x176 -framerate 25 -i - -filter_complex "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" -loop 0 preview.gif
 use mouse_point::{
     art::render,
-    motion::{Bounds, Buttons, Cat, Point},
+    motion::{Bounds, Cat, Point, PointerInput},
 };
 use std::io::{self, Write};
 use tiny_skia::{FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -14,6 +14,7 @@ const SIDE: u32 = 104;
 const DT: f32 = 1.0 / 25.0;
 const CLICKS: [i32; 2] = [39, 131];
 const HOLD: std::ops::Range<i32> = CLICKS[1]..159;
+const BUSY: std::ops::Range<i32> = 74..110;
 
 fn pointer(n: i32) -> Point {
     let ease = |start, end| {
@@ -50,6 +51,16 @@ fn cursor(canvas: &mut Pixmap, p: Point, n: i32) {
             let ring = PathBuilder::from_circle(0., 0., 4.0 + t * 17.0).unwrap();
             paint.set_color_rgba8(238, 158, 39, (230.0 * (1.0 - t)) as u8);
             canvas.stroke_path(&ring, &paint, &stroke, at, None);
+        }
+    }
+    if BUSY.contains(&n) {
+        // Simulate Windows' background-work indicator next to the arrow.
+        for i in 0..12 {
+            let angle = std::f32::consts::TAU * (i as f32 / 12. + n as f32 * DT / 0.8);
+            let dot =
+                PathBuilder::from_circle(22. + angle.cos() * 7., angle.sin() * 7., 2.1).unwrap();
+            paint.set_color_rgba8(4, 135, 185, 51 + i * 18);
+            canvas.fill_path(&dot, &paint, FillRule::Winding, at, None);
         }
     }
     if HOLD.contains(&n) {
@@ -103,12 +114,13 @@ fn main() -> io::Result<()> {
                 cat.step(0.125, p, bounds, SIDE as f32, false, false);
             }
         }
-        let buttons = Buttons {
+        let input = PointerInput {
             pressed: CLICKS.contains(&n),
             held: HOLD.contains(&n),
-            scroll: n == 80,
+            busy: BUSY.contains(&n),
+            scroll: false,
         };
-        let f = cat.step_with_buttons(DT, p, bounds, SIDE as f32, buttons);
+        let f = cat.step_with_input(DT, p, bounds, SIDE as f32, input);
         if i < 0 {
             continue;
         }

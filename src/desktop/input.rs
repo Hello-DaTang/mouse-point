@@ -1,15 +1,17 @@
-//! Receive only raw mouse input, without capturing, filtering or replaying it.
-use mouse_point::motion::Buttons;
+//! Observe the pointer without capturing, filtering or replaying mouse input.
+use mouse_point::motion::PointerInput;
 use std::{cell::Cell, io, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM},
+    Foundation::{HWND, LPARAM, POINT},
     UI::{
         Input::{
             KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             *,
         },
         WindowsAndMessaging::{
-            RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL,
+            GetCursorInfo, GetCursorPos, LoadCursorW, CURSORINFO, CURSOR_SHOWING, HCURSOR,
+            IDC_APPSTARTING, IDC_WAIT, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+            RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL,
         },
     },
 };
@@ -28,15 +30,51 @@ impl Sample {
         self.active |= moved || self.pressed || self.wheel || flags & RI_MOUSE_LEFT_BUTTON_UP != 0;
     }
 
-    pub fn buttons(self) -> Buttons {
+    pub fn input(self, busy: bool) -> PointerInput {
         // Only the high bit describes the current physical button. Polling this
         // each frame also recovers a missing release after a desktop switch.
         let held = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 };
-        Buttons {
+        PointerInput {
             pressed: self.pressed,
             held,
             scroll: self.wheel,
+            busy,
         }
+    }
+}
+
+#[derive(Default)]
+pub struct CursorState {
+    previous: HCURSOR,
+    busy: bool,
+}
+
+impl CursorState {
+    pub fn read(&mut self) -> Option<(POINT, bool)> {
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut info) } != 0 {
+            return Some((info.ptScreenPos, self.is_busy(&info)));
+        }
+        let mut pos = POINT::default();
+        (unsafe { GetCursorPos(&mut pos) } != 0).then_some((pos, false))
+    }
+
+    fn is_busy(&mut self, info: &CURSORINFO) -> bool {
+        if info.flags != CURSOR_SHOWING || info.hCursor.is_null() {
+            return false;
+        }
+        if self.previous != info.hCursor {
+            // These are shared system cursors. Compare handles only when the
+            // shape changes and leave ownership with Windows.
+            self.previous = info.hCursor;
+            self.busy = [IDC_WAIT, IDC_APPSTARTING]
+                .into_iter()
+                .any(|id| unsafe { LoadCursorW(null_mut(), id) == info.hCursor });
+        }
+        self.busy
     }
 }
 
@@ -98,5 +136,33 @@ mod tests {
         let mut release = Sample::default();
         release.record(RI_MOUSE_LEFT_BUTTON_UP, false);
         assert!(release.active && !release.pressed);
+    }
+
+    #[test]
+    fn detects_visible_standard_wait_and_background_cursors() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CURSOR_SUPPRESSED, IDC_ARROW, IDC_HAND};
+        let mut state = CursorState::default();
+        for (id, busy) in [
+            (IDC_ARROW, false),
+            (IDC_WAIT, true),
+            (IDC_APPSTARTING, true),
+            (IDC_HAND, false),
+        ] {
+            let mut info = CURSORINFO {
+                flags: CURSOR_SHOWING,
+                hCursor: unsafe { LoadCursorW(null_mut(), id) },
+                ..Default::default()
+            };
+            assert!(!info.hCursor.is_null());
+            assert_eq!(state.is_busy(&info), busy);
+            assert_eq!(state.is_busy(&info), busy);
+            info.flags = CURSOR_SUPPRESSED;
+            assert!(!state.is_busy(&info));
+        }
+        let empty = CURSORINFO {
+            flags: CURSOR_SHOWING,
+            ..Default::default()
+        };
+        assert!(!state.is_busy(&empty));
     }
 }

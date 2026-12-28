@@ -201,6 +201,7 @@ fn monitor(pointer: POINT, mode: i32) -> io::Result<(i32, Bounds)> {
 
 #[derive(Default)]
 struct Scene {
+    cursor_state: input::CursorState,
     cat: Option<Cat>,
     surface: Option<Surface>,
     last_frame: Option<Frame>,
@@ -219,12 +220,11 @@ impl Scene {
 
     fn update(&mut self, window: &Window, mode: i32, dt: f32, eco: bool) -> io::Result<u32> {
         let events = input::PENDING.take();
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        let Some((cursor, busy)) = self.cursor_state.read() else {
             // Secure desktop, lock screen or a session switch.
             self.hide(window);
             return Ok(4);
-        }
+        };
         let pointer = Point {
             x: cursor.x as f32,
             y: cursor.y as f32,
@@ -235,11 +235,11 @@ impl Scene {
             return Ok(4);
         };
         let cat = self.cat.get_or_insert_with(|| Cat::new(pointer));
-        let buttons = events.buttons();
-        let frame = cat.step_with_buttons(dt, pointer, bounds, side as f32, buttons);
+        let input = events.input(busy);
+        let frame = cat.step_with_input(dt, pointer, bounds, side as f32, input);
         if self.surface.as_ref().map(|v| v.side) != Some(side) {
             self.surface = Some(Surface::new(side)?);
-        } else if buttons.held
+        } else if input.held
             && frame.pose == Pose::Pounce
             && frame.phase == 0.5
             && self.last_frame == Some(frame)

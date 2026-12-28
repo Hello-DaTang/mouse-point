@@ -59,12 +59,13 @@ pub struct Frame {
     pub look_y: f32,
 }
 
-/// A press and release can both occur between two animation frames.
+/// Clicks and wheel ticks are events. Held and busy are current states.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Buttons {
+pub struct PointerInput {
     pub pressed: bool,
     pub held: bool,
     pub scroll: bool,
+    pub busy: bool,
 }
 
 /// Detect large, quick reversals in any direction. Comparing entire strokes
@@ -146,26 +147,26 @@ impl Cat {
         click: bool,
         scroll: bool,
     ) -> Frame {
-        self.step_with_buttons(
+        self.step_with_input(
             dt,
             pointer,
             bounds,
             size,
-            Buttons {
+            PointerInput {
                 pressed: click,
-                held: false,
                 scroll,
+                ..Default::default()
             },
         )
     }
 
-    pub fn step_with_buttons(
+    pub fn step_with_input(
         &mut self,
         dt: f32,
         pointer: Point,
         bounds: Bounds,
         size: f32,
-        buttons: Buttons,
+        input: PointerInput,
     ) -> Frame {
         // Drop stale time after a suspended session or an open tray menu.
         let dt = dt.clamp(0.0, 0.3);
@@ -175,14 +176,14 @@ impl Cat {
         if moved {
             self.pointer = pointer;
         }
-        self.quiet = if moved || buttons.pressed || buttons.held || buttons.scroll {
+        self.quiet = if moved || input.pressed || input.held || input.scroll || input.busy {
             0.0
         } else {
             self.quiet + dt
         };
         self.follow(dt, bounds, size, if moved { delta.x } else { 0.0 });
         let shake = self.shake.update(dt, self.pointer, size);
-        self.animate(dt, self.velocity.length() / size, buttons, shake);
+        self.animate(dt, self.velocity.length() / size, input, shake);
         self.frame
     }
 
@@ -250,13 +251,13 @@ impl Cat {
         f.look_y += (gaze - f.look_y) * (1.0 - (-14.0 * dt).exp());
     }
 
-    fn animate(&mut self, dt: f32, speed: f32, buttons: Buttons, shake: bool) {
+    fn animate(&mut self, dt: f32, speed: f32, input: PointerInput, shake: bool) {
         use Pose::*;
         const SWAT_SECONDS: f32 = 0.32;
         let f = &mut self.frame;
         // The paw reaches full height halfway through the stroke. Re-pressing
         // on the way down mirrors the phase to lift from the current height.
-        if buttons.held {
+        if input.held || input.pressed {
             f.phase = if f.pose == Pounce {
                 (f.phase.min(1.0 - f.phase) + dt / SWAT_SECONDS).min(0.5)
             } else {
@@ -265,10 +266,16 @@ impl Cat {
             f.pose = Pounce;
             return;
         }
+        // Loop at a gentler pace while Windows is busy. Retain the fractional
+        // part across frames, then finish the current turn when the cursor clears.
+        if f.pose == Roll && input.busy {
+            f.phase = (f.phase + dt / 0.8).fract();
+            return;
+        }
         let duration = match f.pose {
             Pounce => SWAT_SECONDS,
             Roll => 0.58,
-            Dizzy => 1.35,
+            Dizzy if !input.busy => 1.35,
             _ => 0.0,
         };
         // Finish one-shot reactions even if a wheel keeps sending events.
@@ -279,12 +286,10 @@ impl Cat {
             }
             f.phase = 0.0;
         }
-        let next = if shake {
-            Dizzy
-        } else if buttons.scroll {
+        let next = if input.busy || input.scroll {
             Roll
-        } else if buttons.pressed {
-            Pounce
+        } else if shake {
+            Dizzy
         } else if speed > 6.5 || (f.pose == Run && speed > 5.0) {
             Run
         } else if speed > 0.35 || (f.pose == Walk && speed > 0.2) {
@@ -325,11 +330,61 @@ mod tests {
         cat.step(1.0 / 60.0, p, SCREEN, 80.0, false, false)
     }
 
-    const HOLD: Buttons = Buttons {
+    const HOLD: PointerInput = PointerInput {
         pressed: false,
         held: true,
         scroll: false,
+        busy: false,
     };
+
+    const BUSY: PointerInput = PointerInput {
+        pressed: false,
+        held: false,
+        scroll: false,
+        busy: true,
+    };
+
+    #[test]
+    fn busy_cursor_wakes_the_cat_loops_and_finishes_upright() {
+        let mut cat = Cat::new(START);
+        for _ in 0..24 {
+            cat.step(0.25, START, SCREEN, 80., false, false);
+        }
+        assert_eq!(cat.frame.pose, Pose::Sleep);
+        let mut phase = cat.step_with_input(0.25, START, SCREEN, 80., BUSY).phase;
+        assert_eq!(phase, 0.);
+        let mut turns = 0;
+        for _ in 0..170 {
+            let f = cat.step_with_input(0.04, START, SCREEN, 80., BUSY);
+            assert_eq!(f.pose, Pose::Roll);
+            if f.phase < phase {
+                turns += 1;
+            }
+            phase = f.phase;
+        }
+        assert_eq!(turns, 8);
+        let finish = tick(&mut cat, START);
+        assert!(finish.pose == Pose::Roll && finish.phase > phase);
+        for _ in 0..40 {
+            tick(&mut cat, START);
+        }
+        assert_eq!(cat.frame.pose, Pose::Idle);
+    }
+
+    #[test]
+    fn hold_overrides_busy_until_the_paw_is_lowered() {
+        let mut cat = Cat::new(START);
+        let held = PointerInput { held: true, ..BUSY };
+        cat.step_with_input(0.02, START, SCREEN, 80., BUSY);
+        for _ in 0..30 {
+            cat.step_with_input(0.04, START, SCREEN, 80., held);
+        }
+        assert_eq!((cat.frame.pose, cat.frame.phase), (Pose::Pounce, 0.5));
+        let dropping = cat.step_with_input(0.08, START, SCREEN, 80., BUSY);
+        assert_eq!((dropping.pose, dropping.phase), (Pose::Pounce, 0.75));
+        let back = cat.step_with_input(0.08, START, SCREEN, 80., BUSY);
+        assert_eq!((back.pose, back.phase), (Pose::Roll, 0.0));
+    }
 
     #[test]
     fn hold_stays_at_the_peak_past_sleep_and_releases_smoothly() {
@@ -338,11 +393,11 @@ mod tests {
             let mut cat = Cat::new(START);
             let mut last = 0.0;
             for n in 0..fps * 6 {
-                let buttons = Buttons {
+                let input = PointerInput {
                     pressed: n == 0,
                     ..HOLD
                 };
-                let f = cat.step_with_buttons(dt, START, SCREEN, 80., buttons);
+                let f = cat.step_with_input(dt, START, SCREEN, 80., input);
                 assert_eq!(f.pose, Pose::Pounce);
                 assert!((last..=0.5).contains(&f.phase));
                 if n as f32 * dt >= 0.17 {
@@ -365,18 +420,18 @@ mod tests {
         let mut cat = Cat::new(START);
         let roll = cat.step(0.016, START, SCREEN, 80., false, true);
         assert_eq!(roll.pose, Pose::Roll);
-        cat.step_with_buttons(0.016, START, SCREEN, 80., HOLD);
-        cat.step_with_buttons(0.16, START, SCREEN, 80., HOLD);
+        cat.step_with_input(0.016, START, SCREEN, 80., HOLD);
+        cat.step_with_input(0.16, START, SCREEN, 80., HOLD);
         let target = Point {
             x: START.x + 320.,
             ..START
         };
         for n in 0..60 {
-            let buttons = Buttons {
+            let input = PointerInput {
                 scroll: n == 10,
                 ..HOLD
             };
-            let f = cat.step_with_buttons(1. / 60., target, SCREEN, 80., buttons);
+            let f = cat.step_with_input(1. / 60., target, SCREEN, 80., input);
             assert_eq!((f.pose, f.phase), (Pose::Pounce, 0.5));
         }
         assert!(cat.frame.center.x > roll.center.x + 300.);
@@ -392,13 +447,13 @@ mod tests {
             assert_eq!((f.pose, f.phase), (Pose::Pounce, phase));
         }
         assert_eq!(next(&mut cat).pose, Pose::Idle);
-        cat.step_with_buttons(0.016, START, SCREEN, 80., HOLD);
-        cat.step_with_buttons(0.16, START, SCREEN, 80., HOLD);
+        cat.step_with_input(0.016, START, SCREEN, 80., HOLD);
+        cat.step_with_input(0.16, START, SCREEN, 80., HOLD);
         assert_eq!(next(&mut cat).phase, 0.75);
-        let rising = cat.step_with_buttons(0.04, START, SCREEN, 80., HOLD);
+        let rising = cat.step_with_input(0.04, START, SCREEN, 80., HOLD);
         assert_eq!(rising.phase, 0.375);
         assert_eq!(
-            cat.step_with_buttons(0.04, START, SCREEN, 80., HOLD).phase,
+            cat.step_with_input(0.04, START, SCREEN, 80., HOLD).phase,
             0.5
         );
     }
