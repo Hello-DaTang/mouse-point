@@ -6,7 +6,7 @@ mod profile;
 mod surface;
 mod tray;
 
-use mouse_point::motion::{Bounds, Cat, Point, Pose};
+use mouse_point::motion::{Bounds, Cat, Frame, Point, Pose};
 use std::{
     cell::Cell,
     io,
@@ -203,6 +203,7 @@ fn monitor(pointer: POINT, mode: i32) -> io::Result<(i32, Bounds)> {
 struct Scene {
     cat: Option<Cat>,
     surface: Option<Surface>,
+    last_frame: Option<Frame>,
     visible: bool,
 }
 
@@ -213,6 +214,7 @@ impl Scene {
         }
         self.visible = false;
         self.cat = None;
+        self.last_frame = None;
     }
 
     fn update(&mut self, window: &Window, mode: i32, dt: f32, eco: bool) -> io::Result<u32> {
@@ -233,11 +235,22 @@ impl Scene {
             return Ok(4);
         };
         let cat = self.cat.get_or_insert_with(|| Cat::new(pointer));
-        let frame = cat.step(dt, pointer, bounds, side as f32, events.click, events.wheel);
+        let buttons = events.buttons();
+        let frame = cat.step_with_buttons(dt, pointer, bounds, side as f32, buttons);
         if self.surface.as_ref().map(|v| v.side) != Some(side) {
             self.surface = Some(Surface::new(side)?);
+        } else if buttons.held
+            && frame.pose == Pose::Pounce
+            && frame.phase == 0.5
+            && self.last_frame == Some(frame)
+            && !events.active
+        {
+            // A stationary held paw needs no repaint. Dragging or releasing
+            // wakes the timer through WM_INPUT, just as it does during sleep.
+            return Ok(12);
         }
         self.surface.as_mut().unwrap().present(window.0, frame)?;
+        self.last_frame = Some(frame);
         if !self.visible {
             window.show(true);
             self.visible = true;

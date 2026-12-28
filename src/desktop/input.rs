@@ -1,18 +1,43 @@
 //! Receive only raw mouse input, without capturing, filtering or replaying it.
+use mouse_point::motion::Buttons;
 use std::{cell::Cell, io, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     UI::{
-        Input::*,
-        WindowsAndMessaging::{RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_WHEEL},
+        Input::{
+            KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            *,
+        },
+        WindowsAndMessaging::{
+            RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL,
+        },
     },
 };
 
 #[derive(Default, Copy, Clone)]
 pub struct Sample {
     pub active: bool,
-    pub click: bool,
-    pub wheel: bool,
+    pressed: bool,
+    wheel: bool,
+}
+
+impl Sample {
+    fn record(&mut self, flags: u32, moved: bool) {
+        self.pressed |= flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0;
+        self.wheel |= flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0;
+        self.active |= moved || self.pressed || self.wheel || flags & RI_MOUSE_LEFT_BUTTON_UP != 0;
+    }
+
+    pub fn buttons(self) -> Buttons {
+        // Only the high bit describes the current physical button. Polling this
+        // each frame also recovers a missing release after a desktop switch.
+        let held = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 };
+        Buttons {
+            pressed: self.pressed,
+            held,
+            scroll: self.wheel,
+        }
+    }
 }
 
 thread_local! {
@@ -56,8 +81,22 @@ pub unsafe fn record(lp: LPARAM) {
     let mouse = raw.data.mouse;
     let flags = u32::from(mouse.Anonymous.Anonymous.usButtonFlags);
     let mut s = PENDING.get();
-    s.click |= flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0;
-    s.wheel |= flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0;
-    s.active |= s.click || s.wheel || mouse.lLastX != 0 || mouse.lLastY != 0;
+    s.record(flags, mouse.lLastX != 0 || mouse.lLastY != 0);
     PENDING.set(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_tap_and_release_only_both_wake_the_renderer() {
+        let mut tap = Sample::default();
+        tap.record(RI_MOUSE_LEFT_BUTTON_DOWN, false);
+        tap.record(RI_MOUSE_LEFT_BUTTON_UP, false);
+        assert!(tap.active && tap.pressed);
+        let mut release = Sample::default();
+        release.record(RI_MOUSE_LEFT_BUTTON_UP, false);
+        assert!(release.active && !release.pressed);
+    }
 }

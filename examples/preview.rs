@@ -3,7 +3,7 @@
 //! cargo run --quiet --release --example preview | ffmpeg -f rawvideo -pixel_format rgb24 -video_size 580x176 -framerate 25 -i - -filter_complex "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" -loop 0 preview.gif
 use mouse_point::{
     art::render,
-    motion::{Bounds, Cat, Point},
+    motion::{Bounds, Buttons, Cat, Point},
 };
 use std::io::{self, Write};
 use tiny_skia::{FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -13,6 +13,7 @@ const HEIGHT: u32 = 176;
 const SIDE: u32 = 104;
 const DT: f32 = 1.0 / 25.0;
 const CLICKS: [i32; 2] = [39, 131];
+const HOLD: std::ops::Range<i32> = CLICKS[1]..159;
 
 fn pointer(n: i32) -> Point {
     let ease = |start, end| {
@@ -22,10 +23,11 @@ fn pointer(n: i32) -> Point {
     let a = ease(13, 31);
     let b = ease(56, 71);
     let c = ease(110, 120);
+    let drag = ease(139, 147) - ease(147, 156);
     let wake = ease(230, 235) - ease(235, 240);
     let arc = |t: f32| t * (1.0 - t);
     Point {
-        x: 352.0 + 106.0 * a - 372.0 * b + 266.0 * c,
+        x: 352.0 + 106.0 * a - 372.0 * b + 266.0 * c + 70.0 * drag,
         y: 42.0 + 16.0 * a - 27.0 * b + 11.0 * c
             - 72.0 * arc(a)
             - 70.0 * arc(b)
@@ -49,6 +51,11 @@ fn cursor(canvas: &mut Pixmap, p: Point, n: i32) {
             paint.set_color_rgba8(238, 158, 39, (230.0 * (1.0 - t)) as u8);
             canvas.stroke_path(&ring, &paint, &stroke, at, None);
         }
+    }
+    if HOLD.contains(&n) {
+        let ring = PathBuilder::from_circle(0., 0., 10.).unwrap();
+        paint.set_color_rgba8(238, 158, 39, 235);
+        canvas.stroke_path(&ring, &paint, &stroke, at, None);
     }
     let mut path = PathBuilder::new();
     path.move_to(0., 0.);
@@ -96,7 +103,12 @@ fn main() -> io::Result<()> {
                 cat.step(0.125, p, bounds, SIDE as f32, false, false);
             }
         }
-        let f = cat.step(DT, p, bounds, SIDE as f32, CLICKS.contains(&n), n == 80);
+        let buttons = Buttons {
+            pressed: CLICKS.contains(&n),
+            held: HOLD.contains(&n),
+            scroll: n == 80,
+        };
+        let f = cat.step_with_buttons(DT, p, bounds, SIDE as f32, buttons);
         if i < 0 {
             continue;
         }
